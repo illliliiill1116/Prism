@@ -68,17 +68,34 @@ static inline chunk_result_t chunk_decode_biomes(
 }
 
 /*
- * The name of palette entry `index`, for both entry shapes:
- *   - biomes:       a plain string, e.g. "minecraft:plains"
- *   - block_states: a compound with "Name" and optional "Properties"
+ * The name of a block state or palette entry, in any of its shapes:
+ *   - a plain string, e.g. "minecraft:plains" (biomes; from 26.3 also a
+ *     block state without properties)
+ *   - a compound with "Name" and optional "Properties" (block states
+ *     before 26.3)
+ *   - a compound with "id" and optional "properties" (from 26.3)
+ *   - a compound whose one key is "": a plain string wrapped so it can sit
+ *     in a list with compounds (26.3's mixed palettes)
+ * The name is not null-terminated; compare by length.
  */
+chunk_result_t chunk_state_name(
+    const nbt_pool_t *pool, const nbt_tag_t *entry,
+    const char **out_name, uint16_t *out_name_len);
+
+/*
+ * A block state's properties compound ("Properties", or "properties" from
+ * 26.3), not copied, or NULL when it has none.
+ */
+const nbt_tag_t *chunk_state_properties(const nbt_pool_t *pool, const nbt_tag_t *entry);
+
+/* chunk_state_name of palette entry `index` */
 chunk_result_t chunk_palette_entry_name(
     const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t index,
     const char **out_name, uint16_t *out_name_len);
 
 /*
  * One blockstate property of palette entry `index` ("facing" -> "east").
- * CHUNK_ERR_MISSING_TAG when the entry has no "Properties" or not this key
+ * CHUNK_ERR_MISSING_TAG when the entry has no properties or not this key
  * - both normal. The value is not null-terminated; compare by length.
  */
 chunk_result_t chunk_palette_entry_property(
@@ -86,8 +103,8 @@ chunk_result_t chunk_palette_entry_property(
     const char *key, const char **out_value, uint16_t *out_value_len);
 
 /*
- * Sets *out_properties to palette entry `index`'s raw "Properties"
- * compound (not copied, valid as long as `pool`), or NULL when it has none. For callers that enumerate
+ * Sets *out_properties to palette entry `index`'s raw properties
+ * compound (chunk_state_properties; not copied, valid as long as `pool`), or NULL when it has none. For callers that enumerate
  * every property: iterate with nbt_child_at(); each child's name is the
  * property and its string the value.
  */

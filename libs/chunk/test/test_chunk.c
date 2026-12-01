@@ -209,7 +209,72 @@ static void test_full_synthetic_chunk(void) {
     free(buf);
 }
 
+/* A tiny NBT writer for hand-built palettes */
+typedef struct { uint8_t b[512]; size_t n; } nb_t;
+static void nb_u8(nb_t *w, uint8_t v) { w->b[w->n++] = v; }
+static void nb_u16(nb_t *w, uint16_t v) { nb_u8(w, (uint8_t)(v >> 8)); nb_u8(w, (uint8_t)v); }
+static void nb_u32(nb_t *w, uint32_t v) { nb_u16(w, (uint16_t)(v >> 16)); nb_u16(w, (uint16_t)v); }
+static void nb_str(nb_t *w, const char *s) { size_t l = strlen(s); nb_u16(w, (uint16_t)l); memcpy(w->b + w->n, s, l); w->n += l; }
+static void nb_head(nb_t *w, uint8_t type, const char *name) { nb_u8(w, type); nb_str(w, name); }
+
+static int name_is(const nbt_pool_t *pool, const nbt_tag_t *pal, uint32_t i, const char *want) {
+    const char *name; uint16_t len;
+    return chunk_palette_entry_name(pool, pal, i, &name, &len) == CHUNK_OK &&
+           len == strlen(want) && memcmp(name, want, len) == 0;
+}
+
+static int prop_is(const nbt_pool_t *pool, const nbt_tag_t *pal, uint32_t i, const char *key, const char *want) {
+    const char *v; uint16_t len;
+    return chunk_palette_entry_property(pool, pal, i, key, &v, &len) == CHUNK_OK &&
+           len == strlen(want) && memcmp(v, want, len) == 0;
+}
+
+/* 26.3's block palettes: a state without properties is a plain string, one
+ * with them {id, properties}; a list holding both wraps the strings as
+ * {"": name}. The pre-26.3 {Name, Properties} still reads alongside. */
+static void test_26_3_palette_shapes(void) {
+    nb_t w = {0};
+    nb_u8(&w, 10); nb_u16(&w, 0);                       /* root */
+    nb_head(&w, 9, "mixed"); nb_u8(&w, 10); nb_u32(&w, 3);
+    nb_head(&w, 8, ""); nb_str(&w, "minecraft:stone"); nb_u8(&w, 0);
+    nb_head(&w, 8, "id"); nb_str(&w, "minecraft:water");
+    nb_head(&w, 10, "properties"); nb_head(&w, 8, "level"); nb_str(&w, "8"); nb_u8(&w, 0);
+    nb_u8(&w, 0);
+    nb_head(&w, 8, "Name"); nb_str(&w, "minecraft:oak_stairs");
+    nb_head(&w, 10, "Properties"); nb_head(&w, 8, "facing"); nb_str(&w, "east"); nb_u8(&w, 0);
+    nb_u8(&w, 0);
+    nb_head(&w, 9, "strings"); nb_u8(&w, 8); nb_u32(&w, 2);
+    nb_str(&w, "minecraft:air"); nb_str(&w, "minecraft:dirt");
+    nb_u8(&w, 0);                                        /* end root */
+
+    nbt_pool_t pool;
+    nbt_pool_init(&pool);
+    nbt_tag_t *root;
+    CHECK(nbt_parse(&pool, w.b, w.n, &root) == NBT_OK, "26.3 palette doc parses");
+
+    const nbt_tag_t *mixed = nbt_compound_getz(&pool, root, "mixed");
+    CHECK(name_is(&pool, mixed, 0, "minecraft:stone"), "a wrapped string entry {\"\": name} gives its name");
+    CHECK(name_is(&pool, mixed, 1, "minecraft:water"), "an {id, properties} entry gives its id");
+    CHECK(prop_is(&pool, mixed, 1, "level", "8"), "an {id, properties} entry gives its properties");
+    CHECK(name_is(&pool, mixed, 2, "minecraft:oak_stairs"), "a {Name, Properties} entry still gives its name");
+    CHECK(prop_is(&pool, mixed, 2, "facing", "east"), "a {Name, Properties} entry still gives its properties");
+
+    const nbt_tag_t *props;
+    chunk_palette_entry_properties(&pool, mixed, 0, &props);
+    CHECK(props == NULL, "a wrapped string entry has no properties");
+    chunk_palette_entry_properties(&pool, mixed, 1, &props);
+    CHECK(props && props->child_count == 1, "the properties compound of an {id, properties} entry");
+
+    const nbt_tag_t *strings = nbt_compound_getz(&pool, root, "strings");
+    CHECK(name_is(&pool, strings, 1, "minecraft:dirt"), "a plain string block state gives its name");
+    chunk_palette_entry_properties(&pool, strings, 1, &props);
+    CHECK(props == NULL, "a plain string block state has no properties");
+
+    nbt_pool_free(&pool);
+}
+
 int main(void) {
+    test_26_3_palette_shapes();
     test_single_entry_palette();
     test_exact_round_trip_block_states();
     test_exact_round_trip_biomes();

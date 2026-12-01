@@ -228,10 +228,9 @@ uint32_t intern_state(const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t
 }
 
 uint32_t intern_block_state(const nbt_pool_t *pool, const nbt_tag_t *bs) {
-    const nbt_tag_t *n = bs && bs->type == NBT_COMPOUND ? nbt_compound_getz(pool, bs, "Name") : NULL;
-    if (!n || n->type != NBT_STRING || n->string.len > 0xffff) return 0;
-    const nbt_tag_t *props = nbt_compound_getz(pool, bs, "Properties");
-    return intern_named(pool, n->string.data, (uint16_t)n->string.len, props && props->type == NBT_COMPOUND ? props : NULL);
+    const char *name; uint16_t nlen;
+    if (chunk_state_name(pool, bs, &name, &nlen) != CHUNK_OK) return 0;
+    return intern_named(pool, name, nlen, chunk_state_properties(pool, bs));
 }
 
 static uint32_t intern_named(const nbt_pool_t *pool, const char *name, uint16_t nlen, const nbt_tag_t *props) {

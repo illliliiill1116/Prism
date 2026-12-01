@@ -64,38 +64,45 @@ chunk_result_t chunk_decode_paletted_container(
     return CHUNK_OK;
 }
 
+chunk_result_t chunk_state_name(
+    const nbt_pool_t *pool, const nbt_tag_t *entry,
+    const char **out_name, uint16_t *out_name_len) {
+
+    if (!entry) return CHUNK_ERR_BAD_TAG_TYPE;
+    const nbt_tag_t *name_tag = entry;
+    if (entry->type == NBT_COMPOUND) {
+        /* "Name" before 26.3; "id" from 26.3; "" wraps a bare-string entry
+         * in a list that also holds compounds (NBT lists have one type) */
+        static const char *const KEYS[] = { "Name", "id", "" };
+        name_tag = NULL;
+        for (size_t k = 0; k < sizeof KEYS / sizeof KEYS[0] && !name_tag; k++)
+            name_tag = nbt_compound_getz(pool, entry, KEYS[k]);
+    }
+    if (!name_tag || name_tag->type != NBT_STRING || name_tag->string.len > 0xffff) return CHUNK_ERR_BAD_TAG_TYPE;
+    *out_name = name_tag->string.data;
+    *out_name_len = (uint16_t)name_tag->string.len;
+    return CHUNK_OK;
+}
+
+const nbt_tag_t *chunk_state_properties(const nbt_pool_t *pool, const nbt_tag_t *entry) {
+    if (!entry || entry->type != NBT_COMPOUND) return NULL;
+    const nbt_tag_t *props = nbt_compound_getz(pool, entry, "Properties");
+    if (!props) props = nbt_compound_getz(pool, entry, "properties");
+    return props && props->type == NBT_COMPOUND ? props : NULL;
+}
+
 chunk_result_t chunk_palette_entry_name(
     const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t index,
     const char **out_name, uint16_t *out_name_len) {
 
-    const nbt_tag_t *entry = nbt_child_at(pool, palette, index);
-
-    if (entry->type == NBT_STRING) {
-        *out_name = entry->string.data;
-        *out_name_len = (uint16_t)entry->string.len;
-        return CHUNK_OK;
-    }
-
-    if (entry->type == NBT_COMPOUND) {
-        const nbt_tag_t *name_tag = nbt_compound_getz(pool, entry, "Name");
-        if (!name_tag || name_tag->type != NBT_STRING) return CHUNK_ERR_BAD_TAG_TYPE;
-        *out_name = name_tag->string.data;
-        *out_name_len = (uint16_t)name_tag->string.len;
-        return CHUNK_OK;
-    }
-
-    return CHUNK_ERR_BAD_TAG_TYPE;
+    return chunk_state_name(pool, nbt_child_at(pool, palette, index), out_name, out_name_len);
 }
 
 chunk_result_t chunk_palette_entry_properties(
     const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t index,
     const nbt_tag_t **out_properties) {
 
-    const nbt_tag_t *entry = nbt_child_at(pool, palette, index);
-    if (entry->type != NBT_COMPOUND) { *out_properties = NULL; return CHUNK_OK; }
-
-    const nbt_tag_t *props = nbt_compound_getz(pool, entry, "Properties");
-    *out_properties = (props && props->type == NBT_COMPOUND) ? props : NULL;
+    *out_properties = chunk_state_properties(pool, nbt_child_at(pool, palette, index));
     return CHUNK_OK;
 }
 
@@ -103,11 +110,8 @@ chunk_result_t chunk_palette_entry_property(
     const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t index,
     const char *key, const char **out_value, uint16_t *out_value_len) {
 
-    const nbt_tag_t *entry = nbt_child_at(pool, palette, index);
-    if (entry->type != NBT_COMPOUND) return CHUNK_ERR_MISSING_TAG;
-
-    const nbt_tag_t *props = nbt_compound_getz(pool, entry, "Properties");
-    if (!props || props->type != NBT_COMPOUND) return CHUNK_ERR_MISSING_TAG;
+    const nbt_tag_t *props = chunk_state_properties(pool, nbt_child_at(pool, palette, index));
+    if (!props) return CHUNK_ERR_MISSING_TAG;
 
     const nbt_tag_t *value_tag = nbt_compound_getz(pool, props, key);
     if (!value_tag || value_tag->type != NBT_STRING) return CHUNK_ERR_MISSING_TAG;

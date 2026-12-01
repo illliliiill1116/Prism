@@ -133,11 +133,11 @@ int parse_chunk(const mca_region_t *r, int lx, int lz, nbt_pool_t *pool, nbt_tag
 
 /* Whether palette entry p is one of the airs (without interning it) */
 static int palette_air(const nbt_pool_t *pool, const nbt_tag_t *pal, uint32_t p) {
-    const nbt_tag_t *name = nbt_compound_getz(pool, nbt_child_at(pool, pal, p), "Name");
-    if (!name || name->type != NBT_STRING) return 1;
+    const char *name; uint16_t nlen;
+    if (chunk_palette_entry_name(pool, pal, p, &name, &nlen) != CHUNK_OK) return 1;
     static const char *const AIRS[] = { "minecraft:air", "minecraft:cave_air", "minecraft:void_air" };
     for (int k = 0; k < 3; k++)
-        if ((size_t)name->string.len == strlen(AIRS[k]) && memcmp(name->string.data, AIRS[k], name->string.len) == 0) return 1;
+        if ((size_t)nlen == strlen(AIRS[k]) && memcmp(name, AIRS[k], nlen) == 0) return 1;
     return 0;
 }
 
