@@ -16,8 +16,7 @@ The demo, viewed in real time in Chrome.
   the app in the browser, nothing to install (Chrome or Edge).
 
 prism is experimental and rough in places: see
-[Limitations](#limitations). More pictures, of a big build, are under
-[License](#license).
+[Limitations](#limitations).
 
 ## Getting started
 
@@ -40,31 +39,27 @@ opens a page in the browser that lists the worlds in Minecraft's saves
 folder and the maps baked so far.
 
 1. Pick a world, and which installed game version's textures to use.
-2. **Choose an area…** draws the world region by region in 2.5D (with
-   `prism overview`). Drag from one corner to the other to pick the area:
-   it lights up block by block as it will be baked, the rest dimmed. A
-   slider sets how deep the ground is cut, and what it cuts away dims too.
-3. It bakes just that (`prism map --clip`), as a map of its own: seconds
-   for a building or a village. Whole regions around the spawn, or all of
-   the world, can be baked too.
+2. **Choose an area…** shows the world from above in 2.5D; drag a box over
+   the area, and set how deep the ground is cut with the slider.
+3. It bakes just that (`prism map --clip`) as a map of its own, in seconds
+   for a building or a village. Regions around the spawn, or the whole
+   world, can be baked too.
 
 For each map:
 
 - **Open** shows it in the viewer, in a new tab.
 - **Update** bakes again only what changed in the world since.
 - **Export** downloads it as a website in a zip (the viewer, a page and
-  the map) to unzip onto any web host or pass on. The page opens where
-  the map was last left in the viewer (the camera, the time of day and
-  the camera panel's settings), so frame the build there first.
+  the map). The page opens where the map was last left in the viewer, so
+  frame the build there first.
 - **Folder** shows its files in the file manager.
 - **Delete** removes the map (not the world).
 
-The app is a small web server on this computer only (`127.0.0.1`, port
-8820 or the next free one), with the page and the viewer built in. It
-stops when its window is closed. The maps go to `%LOCALAPPDATA%\Prism\maps`
-on Windows and `~/.local/share/prism/maps` elsewhere, one folder per world,
-each a map as `prism map` makes it. The viewer loads three.js from
-jsDelivr, so the page needs the internet.
+The app is a small web server on `127.0.0.1` (port 8820 or the next free
+one) that stops when its window is closed. The maps go to
+`%LOCALAPPDATA%\Prism\maps` on Windows and `~/.local/share/prism/maps`
+elsewhere. The viewer loads three.js from jsDelivr, so the page needs the
+internet.
 
 ```bash
 build/prism serve [--port n] [--mc dir] [--data dir] [--no-open]
@@ -88,10 +83,9 @@ the maps in the browser's own storage; nothing is uploaded.
 - Chrome won't let a page pick a folder in `AppData`, so the page can't be
   given `.minecraft` itself, and the world has to be dropped again to
   update its map.
-- A service worker (`sw.js`) serves the maps to the viewer and gives the
-  pages the headers prism's threads need, so the first visit reloads once.
-- A bake takes about 1.1 to 1.4 times as long as the native one, and up to
-  about 1.7 GB of memory a region.
+- The first visit reloads once (a service worker sets up the headers
+  prism's threads need).
+- A bake takes about 1.1 to 1.4 times as long as the native one.
 - **Export** gets a map out of the browser, as a website in a zip like the
   app's, and **Delete** frees the space it takes there.
 
@@ -115,18 +109,13 @@ folder of its overworld's region files.
 A region file or chunk that cannot be read (a damaged save) is left empty,
 with a warning.
 
-Run it again after the world has changed and it bakes only what changed:
-each region whose file changed, plus each neighbour whose margin holds a
-changed chunk (by the chunk timestamps in the region files). If `prism`
-was rebuilt, it bakes everything. Each bake goes to a new folder that
-replaces the old one once it is done, so a map being served is never half
-updated. A viewer that is open at the time notices (by `tiles.bin`'s
-`Last-Modified`, or its index having changed) and loads the region again.
-A region with nothing new in the same second as its bake started may be
-baked once more on the next run.
+Run it again after the world has changed and it bakes only the regions
+that changed (and neighbours whose edge did); after rebuilding `prism`, it
+bakes everything. A region is swapped in only once its bake is done, so a
+map being served is never half updated, and an open viewer reloads it.
 
-The output has a format number. When an update changes it, the viewer says
-so and the map has to be baked again.
+When an update changes the output's format, the viewer says so and the map
+has to be baked again.
 
 Player heads show their skins when the skins are on disk.
 `scripts/fetch_skins.sh <region dir> out/skins` downloads them from
@@ -164,11 +153,8 @@ site, see [docs/embedding.md](docs/embedding.md).
   it was in orbit. Click to capture the mouse (Esc releases it). W flies
   where the view points, Space/E and Shift/Q go up/down, and the wheel sets
   the speed.
-- In fly mode, **G** walks: you fall to the ground and bump into blocks,
-  step up slabs and stairs, Space jumps (and swims, and climbs ladders and
-  vines), and W pressed twice or Shift runs, moving as in Minecraft. **G**
-  again flies. A map baked before walking was added has nothing to walk
-  on: bake it again.
+- In fly mode, **G** walks, as in Minecraft: Space jumps, swims and
+  climbs, and W twice or Shift runs. **G** again flies.
 - The time-of-day bar at the top left sets the sun (06:00 sunrise, 18:00
   sunset, the moon by night); **[** and **]** step it, and **T** or ▶ lets
   the day go by.
@@ -209,10 +195,8 @@ place. Embedded, the same names are `createViewer`'s options.
 
 ![A savanna village by a jungle at sunset, in 2.5D](docs/iso-village.webp)
 
-A savanna village in a survival world at sunset, a 290 x 280-block area
-drawn with `--scale 8 --ss 2 --ymin 48 --sun 160` in about 2.5 s (scaled
-down here). Inset, one of its houses in the morning, with `--scale 32 --ss 2
---sun 50`.
+A savanna village at sunset (`--scale 8 --ss 2 --ymin 48 --sun 160`), and
+inset, one of its houses in the morning (`--scale 32 --ss 2 --sun 50`).
 
 ```bash
 build/prism iso ~/.minecraft/versions/26.2/26.2.jar \
@@ -288,25 +272,8 @@ Each region is cut into 64-block tiles at three levels of detail:
 What a bake writes, and how it finds the water level and leaves out caves:
 [docs/format.md](docs/format.md).
 
-Measured on an AMD Ryzen 7 9800X3D (8 cores, 16 threads) under WSL2 with
-15 GB of memory, baking every region of the world with `prism map`:
-
-| | IHOU (the pictures under License) | A survival world |
-|---|---|---|
-| What it is | One dense build, from the water at y 5 up to y 255, on a flat world | Natural terrain |
-| Regions | 25 (1 with the build) | 35 |
-| World size (region files) | 78 MB | 180 MB |
-| Bake time | 75 s (8.7 CPU-minutes) | 3 min 2 s (25 CPU-minutes) |
-| Peak memory | 1.8 GB | 1.4 GB |
-| Output size | 34 MB | 261 MB |
-
-Peak memory is that of the busiest region, whatever the thread count, as
-`prism map` bakes one region at a time; it grows with how much there is to
-draw, not with the world's size. The output grows with what is drawn: the
-survival world's regions take about 7 MB each, an empty one almost nothing.
-The viewer downloads only what it shows: on a 4-region test map, opening
-on an overview took 7–37 MB, depending on the view, and getting closer
-downloads more of what is near.
+A region of natural terrain bakes to about 7 MB, an empty one to almost
+nothing. The viewer downloads only what it shows.
 
 ## Limitations
 
@@ -322,21 +289,15 @@ downloads more of what is near.
   are not drawn, nor is the text on signs.
 - Barriers, light blocks and structure voids are not drawn; they are
   invisible in the game too.
-- Some blocks are drawn as they stand still: a block a piston was moving
-  when the world was saved, settled where it was going (the game finishes
-  the move as soon as the world loads), an active conduit as an
-  inactive one (its shell), end portals and gateways with one still of
-  their starfield (in the game it slides with the camera), and a dragon's
-  jaw and a piglin's ears at rest. Copper golem statues' eyes don't glow.
-- Chunks compressed with LZ4 (the server's `region-file-compression=lz4`)
-  or too large for the region file (kept in `.mcc` files) are not read.
-  The bake prints a warning for each region file with chunks it could not
-  read, and leaves them empty.
-- Baking needs up to about 2 GB of memory, since a region at a time is held
-  in full (its blocks and light). `prism map` warns when less is free.
-  A world taller than the usual -64..319 (a datapack's height) takes more,
-  in proportion to how high its blocks go. A region is drawn at most 1008
-  blocks high; past that, the bake warns and leaves the rest out.
+- Some blocks are drawn still: a block mid-move in a piston settled where
+  it was going, an active conduit as its shell, end portals with a still
+  starfield, and dragon and piglin heads at rest.
+- Chunks compressed with LZ4 (`region-file-compression=lz4`) or too large
+  for the region file (`.mcc` files) are not read; the bake warns and
+  leaves them empty.
+- Baking needs up to about 2 GB of memory (one region at a time, in
+  full); a world taller than the usual -64..319 takes more. A region is
+  drawn at most 1008 blocks high.
 - `prism map` does not notice a neighbour's edge chunk being deleted
   (only saved), so after trimming a world, bake it into a new folder.
 
