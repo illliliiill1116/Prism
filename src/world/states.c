@@ -182,6 +182,50 @@ static uint32_t collision_of(const state_t *s, const char *bare, const char *key
     return c;
 }
 
+/* The colour of the light a block gives off, on BLOCK_COL's scale (the
+ * light as sRGB): its texels at a quarter or more of its brightest
+ * texel's luminance, over all its faces, weighted by their luminance - a
+ * lantern's flame, not its frame; a soul lantern's blue, a redstone
+ * torch's red. Scaled as bright as BLOCK_COL by luminance, but no channel
+ * past BLOCK_COL's brightest (a deep blue scaled to that luminance would
+ * go far past it). BLOCK_COL itself for a block with no model (lava).
+ * code: how the viewer makes it glow (COLOR_0's alpha over its light
+ * level): bits 0-1, the share of its texels that are bright, 30% to 80%
+ * in thirds (a froglight 3, glowing all over, a lantern 0, a flame in a
+ * frame); bits 2-3 its brightest texel's luminance, nearest of 0.75, 0.30,
+ * 0.12, 0.05 (log scale), what its texels glow by the share of (crying
+ * obsidian, dark all over, glows in its brightest purple too). */
+#define LIGHT_BRIGHT 0.25
+static void light_colour(const state_t *s, float out[3], uint8_t *code) {
+    memcpy(out, BLOCK_COL, sizeof BLOCK_COL);
+    *code = 0;
+    if (!s->shape || !s->shape->element_count) return;
+    double mx = 0, sum[3] = { 0 }, w = 0, nb = 0, na = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t i = 0; i < s->shape->element_count; i++) {
+            const blockmodel_element_t *e = &s->shape->elements[i];
+            for (int fc = 0; fc < FACE_COUNT; fc++) {
+                const blockmodel_shape_face_t *fa = &e->faces[fc];
+                if (fa->texture) tex_glow(fa->texture, fa->u0, fa->v0, fa->u1, fa->v1, pass ? LIGHT_BRIGHT * mx : -1, &mx, sum, &w, &nb, &na);
+            }
+        }
+    if (w <= 0) return;
+    {
+        double f = (nb / na - 0.3) / 0.5;
+        int a = (int)lrint((f < 0 ? 0 : f > 1 ? 1 : f) * 3);
+        int b = mx >= 0.474 ? 0 : mx >= 0.19 ? 1 : mx >= 0.077 ? 2 : 3;
+        *code = (uint8_t)(a | b << 2);
+    }
+    float c[3];
+    for (int k = 0; k < 3; k++) c[k] = lin_to_srgb((float)(sum[k] / w));
+    float lum = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2], top = fmaxf(fmaxf(c[0], c[1]), c[2]);
+    float ref = 0.2126f * BLOCK_COL[0] + 0.7152f * BLOCK_COL[1] + 0.0722f * BLOCK_COL[2];
+    float reft = fmaxf(fmaxf(BLOCK_COL[0], BLOCK_COL[1]), BLOCK_COL[2]);
+    if (lum <= 0 || top <= 0) return;
+    float k = fminf(ref / lum, reft / top);
+    for (int j = 0; j < 3; j++) out[j] = c[j] * k;
+}
+
 static int emission(const char *bare, const char *key) {
     static const struct { const char *name; uint8_t level; } E[] = {
         { "glowstone", 15 }, { "sea_lantern", 15 }, { "jack_o_lantern", 15 }, { "lantern", 15 },
@@ -397,6 +441,11 @@ static uint32_t intern_named(const nbt_pool_t *pool, const char *name, uint16_t 
                     name_is(bare, "player_head") || name_is(bare, "player_wall_head") || name_is(bare, "decorated_pot");
         int e = emission(bare, key);
         s->emit = (uint8_t)(e < 0 ? 0 : e > 15 ? 15 : e);
+        if (s->emit) {
+            uint8_t code;
+            light_colour(s, s->ecol, &code);
+            s->glow = (uint8_t)(s->emit | code << 4);
+        }
         s->coll = collision_of(s, bare, key);
     }
     htab[h] = ++nstates;

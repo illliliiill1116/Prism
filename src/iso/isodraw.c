@@ -37,6 +37,7 @@
 #define SUN_EASE 2.5f
 #define AMB_LIFT 0.6f
 #define GLOW 5.0f
+#define EMIT_FULL 0.6f /* the viewer's, at GLOW 5 */
 #define LEAF_SIDE 0.35f
 #define LEAF_BACK 0.6f
 #define LEAF_TINT 0.6f
@@ -81,8 +82,18 @@ typedef struct {
     float dark[4][3], lit[4][3];
     float s[4][3]; /* shadow map texel x, y; blocks along the sun */
     float slope[2]; /* the face's own plane in the map: blocks per texel */
-    float glow, F, sky[3];
+    float glow, garea, gm, F, sky[3]; /* glow: its light level, how much of it is bright, its brightest (decode_glow) */
 } iql_t;
+
+/* COLOR_0's alpha, prism's state_t.glow, as the viewer's GLOW_SET: the light
+ * level (bits 0-3), the bright share in thirds (4-5), the brightest texel's
+ * luminance (6-7) */
+static void decode_glow(uint8_t g, iql_t *l) {
+    static const float M[4] = { 0.75f, 0.30f, 0.12f, 0.05f };
+    l->glow = (g & 15) / 15.0f;
+    l->garea = (g >> 4 & 3) / 3.0f;
+    l->gm = M[g >> 6];
+}
 
 typedef struct {
     float dir[3], T, gain[3], sky[3], blk, night;
@@ -443,7 +454,7 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             float L = g->turned ? CUT_X * tx * tx + CUT_Z * tz * tz : fabsf(n[0]) > 0.5f ? CUT_X : CUT_Z;
             o->mat = (uint8_t)m;
             o->flags = 0;
-            l->glow = 0;
+            l->glow = l->garea = 0;
             for (int i = 0; i < 4; i++) {
                 double sx, sy;
                 project(I, cx, cz, &P[i * 3], &sx, &sy, &o->d[i]);
@@ -459,7 +470,7 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
     int plant = C0[7] == 0, leaf = C0[7] == LEAF_ALPHA;
     o->mat = (uint8_t)m;
     o->flags = (uint8_t)((plant ? Q_PLANT : 0) | (leaf ? Q_LEAF : 0));
-    l->glow = C0[3] / 255.0f;
+    decode_glow(C0[3], l);
     float ndl = n[0] * S->dir[0] + n[1] * S->dir[1] + n[2] * S->dir[2];
     float diff = clampf((plant ? S->dir[1] : ndl) / SUN_REF, 0, 1.3f);
     /* where it is in the map, pushed 1.5 texels off towards the sun */
@@ -695,9 +706,15 @@ static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[
     float ly = 0.2126f * lit[0] + 0.7152f * lit[1] + 0.0722f * lit[2];
     float lift = AMB_LIFT * clampf(dy / fmaxf(ly, 1e-4f), 0, 1);
     float ty = 0.2126f * tex[0] + 0.7152f * tex[1] + 0.0722f * tex[2];
-    /* the viewer's glow at GLOW_D blocks away: half */
-    float glow = l->glow * 0.5f * GLOW * smoothstepf(0.2f, 0.7f, ty);
-    for (int c = 0; c < 3; c++) out[c] = tex[c] * (lit[c] + lift * dark[c]) + tex[c] * glow;
+    for (int c = 0; c < 3; c++) out[c] = tex[c] * (lit[c] + lift * dark[c]);
+    if (l->glow > 0) { /* the viewer's GLOW_ADD, at GLOW_D blocks away: half */
+        float mask = smoothstepf(0.267f * l->gm, 0.933f * l->gm, ty);
+        for (int c = 0; c < 3; c++) {
+            float cap = tex[c] * EMIT_FULL, full = fmaxf(fminf(out[c], cap), cap * l->glow);
+            float part = out[c] + tex[c] * l->glow * 0.5f * GLOW * mask;
+            out[c] = part + (full - part) * l->garea;
+        }
+    }
     out[3] = tex[3];
 }
 

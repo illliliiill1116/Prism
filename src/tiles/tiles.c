@@ -3,7 +3,7 @@
  * all of a region in one file (write_tiles). */
 #include "prism.h"
 
-/* One tile's quads, "M3T9" (a level part starts from the encoder's state
+/* One tile's quads, "M3TA" (a level part starts from the encoder's state
  * at the end of its shared part, see pack_level_tiles): u32 quads per material (x MAT_COUNT), u32 byte
  * length of each column (x TC_COUNT), then the columns, each padded to 4
  * bytes. The viewer unpacks them, losslessly, into the vertices the glb
@@ -30,7 +30,8 @@
  * mode bit 2, rgb _SUN) and with hit bit 5 blk (rgb _BLK); else what bake()
  * made them of, which the viewer works out as light_from_par does (each
  * byte within 1 of the original, or the quad goes raw): sky u8, rays open
- * + 32 x wet samples; with bit 5 bq u8, block light x 255; with bit 6 tint
+ * + 32 x wet samples; with bit 5 bq u8, block light x 255, and bcol rgb, its
+ * colour x BCOL_Q (/ 255 x 2 as the viewer has it); with bit 6 tint
  * rgb; with wet samples watt u8 and wcol rgb, the water's light through and
  * colour. Then, unless mode bit 2:
  *   win   the first window's start and end in 4ths of the arc (255 as 64),
@@ -44,7 +45,7 @@
  * of the bytes in all). */
 enum { TC_MODE, TC_HIT, TC_DIR, TC_LEN, TC_EDGE, TC_P0, TC_UV, TC_LIT, TC_EMIT, TC_WIN, TC_BLK,
        TC_SHADE, TC_SKY, TC_BQ, TC_TINT, TC_WATT, TC_WCOL, TC_WIN2,
-       TC_BAMP, TC_BNC, TC_PFLAG, TC_COUNT };
+       TC_BAMP, TC_BNC, TC_PFLAG, TC_BCOL, TC_COUNT };
 
 enum { QS_AXIS, QS_PARA, QS_ANY };
 
@@ -110,7 +111,7 @@ static void light_from_par(const uint8_t *R, int nosun, uint8_t out[9]) {
     double sky = F + (1 - F) * (R[0] & 31) / SKY_RAYS, blk = R[1] / 255.0, sh = R[5] / 255.0 * (double)ALBEDO;
     double wet = (R[0] >> 5) / 4.0, att = R[6] / 255.0;
     for (int c = 0; c < 3; c++) {
-        double sc = SKY_COL[c], bc = BLOCK_COL[c], uc = SUN_COL[c];
+        double sc = SKY_COL[c], bc = block_sat(R[10] / 255.0 * 2, R[11] / 255.0 * 2, R[12] / 255.0 * 2, c, blk), uc = SUN_COL[c];
         double base = sc * sky + BD * bc * blk, t = R[2 + c] / 255.0 * 0.5;
         double l1 = base < MIN ? MIN : base > MAX ? MAX : base;
         double l0 = base + uc > MAX ? MAX : base + uc;
@@ -276,7 +277,7 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
                 }
                 const uint8_t *Ri = R + i * PSTRIDE;
                 bput(&col[TC_SKY], Ri, 1);
-                if (blk) bput(&col[TC_BQ], Ri + 1, 1);
+                if (blk) { bput(&col[TC_BQ], Ri + 1, 1); bput(&col[TC_BCOL], Ri + 10, 3); }
                 if (tinted) bput(&col[TC_TINT], Ri + 2, 3);
                 if (Ri[0] >> 5) { bput(&col[TC_WATT], Ri + 6, 1); bput(&col[TC_WCOL], Ri + 7, 3); }
             }
@@ -293,7 +294,7 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
     }
     free(win.p);
     free(win2.p);
-    bput(out, "M3T9", 4);
+    bput(out, "M3TA", 4);
     bput(out, nq, sizeof nq);
     for (int c = 0; c < TC_COUNT; c++) { uint32_t n = (uint32_t)col[c].n; bput(out, &n, 4); }
     for (int c = 0; c < TC_COUNT; c++) {

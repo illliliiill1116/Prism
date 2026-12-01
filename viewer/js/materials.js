@@ -34,23 +34,48 @@ export function setupMaterials(app) {
 	const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
 	return light + ${AMB_LIFT.toFixed(2)} * dark * clamp(dot(dark, Y) / max(dot(light, Y), 1e-4), 0.0, 1.0);
 }`;
-    /* A light-giving block's bright texels (by luminance: a lantern's flame,
-       not its frame) glow on top of the light they get, as much as the block
-       light it gives off (glow, from COLOR_0's alpha) times GLOW, fading with
-       the distance from the eye: half at GLOW_D blocks, a tenth at about 4.6x,
-       so a far light is a dim point, not a bright one that bloom spreads.
-       Close up it fades too, to GLOW_NEAR of it at GLOW_NEAR_D blocks and
-       less, all of it from GLOW_FULL_D: a lantern a step away fills much of
-       the view, and bloom spread all those bright texels into a haze over
-       the whole frame, most of all in the dark. */
-    const GLOW = 5;
+    /* A light-giving block's bright texels (a lantern's flame, not its
+       frame) glow on top of the light they get, as much as the block light
+       it gives off (its level, in glow) times GLOW, fading with the distance
+       from the eye: half at GLOW_D blocks, a tenth at about 4.6x, so a far
+       light is a dim point, not a bright one that bloom spreads. Close up it
+       fades too, to GLOW_NEAR of it at GLOW_NEAR_D blocks and less, all of
+       it from GLOW_FULL_D: a lantern a step away fills much of the view, and
+       bloom spread all those bright texels into a haze over the whole frame,
+       most of all in the dark. Bright is by the block's own brightest texel
+       (vGlowM): 0.27 to 0.93 of it, so crying obsidian's purple glows as a
+       froglight's white does.
+       A block bright from edge to edge (a froglight, an end rod) is drawn
+       otherwise: its face is its texture at EMIT_FULL times its light level
+       (GLOW / 5 of it with ?glow=), or the light it gets if more, capped at
+       EMIT_FULL (so a dim magma block in the sun stays as sunlit as any).
+       Lit by its neighbours (block light up to BLOCK_MAX) and glowing on
+       top, all of such a face went over white, a flat white slab that bloom
+       spread over everything round it. vGlowArea, how much of the block is
+       bright, mixes the two: a lantern keeps the first.
+       glow (COLOR_0's alpha, prism's state_t.glow) holds all three: the
+       light level (bits 0-3), the bright share in thirds (4-5) and the
+       brightest texel's luminance (6-7, of GLOW_M). Faces of blocks that
+       give no light skip all of it. ?glow= sets GLOW. */
+    const GLOW = q.has("glow") ? Number(q.get("glow")) : 5;
+    const EMIT_FULL = 0.6 * GLOW / 5;
     const GLOW_D = 64, GLOW_NEAR = 0.3, GLOW_NEAR_D = 2, GLOW_FULL_D = 16;
-    const GLOW_SET = `{ float d = length(mvPosition.xyz);
-	vGlow = glow * mix(${GLOW_NEAR.toFixed(2)}, 1.0, smoothstep(${GLOW_NEAR_D.toFixed(1)}, ${GLOW_FULL_D.toFixed(1)}, d))
+    const GLOW_SET = `{ float gv = floor(glow * 255.0 + 0.5), mc = floor(gv / 64.0);
+	vGlowL = mod(gv, 16.0) / 15.0;
+	vGlowArea = mod(floor(gv / 16.0), 4.0) / 3.0;
+	vGlowM = mc < 0.5 ? 0.75 : mc < 1.5 ? 0.30 : mc < 2.5 ? 0.12 : 0.05;
+	float d = length(mvPosition.xyz);
+	vGlow = vGlowL * mix(${GLOW_NEAR.toFixed(2)}, 1.0, smoothstep(${GLOW_NEAR_D.toFixed(1)}, ${GLOW_FULL_D.toFixed(1)}, d))
 		/ (1.0 + pow(d / ${GLOW_D.toFixed(1)}, 1.5)); }`;
-    const GLOW_VERT = "attribute float glow;\nvarying float vGlow;";
-    const GLOW_GLSL = `float glowMask(vec3 tex) { return smoothstep(0.2, 0.7, dot(tex, vec3(0.2126, 0.7152, 0.0722))); }`;
-    const GLOW_ADD = `diffuseColor.rgb += tex * vGlow * ${GLOW.toFixed(2)} * glowMask(tex);`;
+    const GLOW_VERT = "attribute float glow;\nvarying float vGlow, vGlowL, vGlowArea, vGlowM;";
+    const GLOW_GLSL = "varying float vGlowL, vGlowArea, vGlowM;";
+    const GLOW_ADD = `if (vGlowL > 0.0) {
+	float mask = smoothstep(0.267 * vGlowM, 0.933 * vGlowM, dot(tex, vec3(0.2126, 0.7152, 0.0722)));
+	vec3 cap = tex * ${EMIT_FULL.toFixed(3)};
+	vec3 full = max(min(diffuseColor.rgb, cap), cap * vGlowL);
+	vec3 part = diffuseColor.rgb + tex * vGlow * ${GLOW.toFixed(2)} * mask;
+	diffuseColor.rgb = mix(part, full, vGlowArea);
+}`;
     /* The sun at a corner: _SUN while the sun is inside one of the corner's
        windows, eased in and out over SUN_EASE 255ths of the arc (vertex),
        times the face's diffuse (fragment, by its normal; plants as if facing
@@ -334,7 +359,7 @@ float caustic() {
                 if (sunlit) sh.vertexShader = sh.vertexShader
                     .replace("#include <common>", "#include <common>\n" + SUN_VERT)
                     .replace("#include <begin_vertex>", "#include <begin_vertex>\n\ttransformed += sway();")
-                    .replace("#include <project_vertex>", "#include <project_vertex>\n\t" + SUN_VERT_MAIN);
+                    .replace("#include <project_vertex>", "#include <project_vertex>\n\t" + SUN_VERT_MAIN );
                 sh.fragmentShader = sh.fragmentShader.replace("#include <common>",
                     "#include <common>\n" + (sunlit ? SUN_FRAG : "vec3 sunLight() { return vec3(0.0); }") + "\n" + LIFT_GLSL)
                     .replace("#include <color_fragment>",
@@ -481,7 +506,8 @@ float nearShadow() {
 	vec3 sl = sunLight();
 	if (dot(sl, vec3(1.0)) > 0.0) sl *= caustic();
 	vec3 lit = dot(sl, vec3(1.0)) > 0.0 ? pow((vColor.rgb + sl) * 2.0, vec3(2.2)) : dark;
-	if (lit != dark && vLeaf < 0.5) lit = mix(lit, dark, nearShadow());
+	float shK = 0.0;
+	if (lit != dark && vLeaf < 0.5) { shK = nearShadow(); lit = mix(lit, dark, shK); }
 	lit = shadeLift(lit, dark);
 	vec3 tex = diffuseColor.rgb;
 	diffuseColor.rgb *= lit;

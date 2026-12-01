@@ -341,8 +341,14 @@ static const float BLK_TAP[BLK_TAPS][3] = {
 
 static float lvl_curve(float l) { return l / (4 - 3 * l); }
 
-static void block_light_at(const float p[3], const float n[3], float out[3]) {
+/* out: the block light at p for normal n, per channel (coloured by what it
+ * comes through); bcol: its colour, in BCOL_Q - the lights' own (ecol),
+ * mixed by how much each gives (one out of sight a tenth as much, so the
+ * fill round a corner takes their colour too), BLOCK_COL with none. */
+static void block_light_at(const float p[3], const float n[3], float out[3], uint8_t bcol[3]) {
     for (int c = 0; c < 3; c++) out[c] = 0;
+    double mix[3] = { 0 }, mw = 0;
+    for (int c = 0; c < 3; c++) bcol[c] = (uint8_t)lrintf(BLOCK_COL[c] * BCOL_Q);
     if (!blkl) return;
     float flood = block_flood_at(p, n), dark[3] = { 1, 1, 1 };
     float o[3] = { p[0] + n[0] * 0.1f, p[1] + n[1] * 0.1f, p[2] + n[2] * 0.1f };
@@ -383,12 +389,23 @@ static void block_light_at(const float p[3], const float n[3], float out[3]) {
                             for (int c = 0; c < 3; c++) lt[c] += tr[c];
                         }
                     }
+                    {
+                        const float *ec = states[gget(e->x, e->y, e->z)].ecol;
+                        double wt = l * (0.1 + (lt[0] + lt[1] + lt[2]) / (3.0 * BLK_TAPS));
+                        for (int c = 0; c < 3; c++) mix[c] += wt * ec[c];
+                        mw += wt;
+                    }
                     if (!seen) continue;
                     for (int c = 0; c < 3; c++) dark[c] *= 1 - l * (lt[c] / BLK_TAPS);
                     if ((e->e - dist) / 15 > flood) flood = (e->e - dist) / 15;
                 }
             }
     for (int c = 0; c < 3; c++) out[c] = 1 - dark[c] * (1 - BLOCK_FILL * lvl_curve(flood));
+    if (mw > 0)
+        for (int c = 0; c < 3; c++) {
+            long q = lrint(mix[c] / mw * BCOL_Q);
+            bcol[c] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+        }
 }
 
 #define SKY_RANGE 20.0f
@@ -494,8 +511,10 @@ static int sun_window(const float p[3], const float n[3], int leaf, uint8_t w[4]
 /* Light at p for normal n, with a full sun (out: a face square on to it,
  * nothing in the way) and with no sun at all (dark). The viewer adds
  * (out - dark) scaled by where the sun is and sun_mask. blk3 is the
- * block light alone at full strength; dark holds BLOCK_DAY of it. */
-static void bake(const float p[3], const float n[3], int leaf, float out[3], float dark[3], float blk3[3], float prm[6]) {
+ * block light alone at full strength; dark holds BLOCK_DAY of it. bcol:
+ * the block light's colour (block_light_at). */
+static void bake(const float p[3], const float n[3], int leaf, float out[3], float dark[3], float blk3[3], float prm[6],
+                 uint8_t bcol[3]) {
     float o[3] = { p[0] + n[0] * 0.02f, p[1] + n[1] * 0.02f, p[2] + n[2] * 0.02f };
     for (int c = 0; c < 3; c++) blk3[c] = 0;
     prm[0] = -1; prm[1] = 0; prm[2] = 1; prm[3] = prm[4] = prm[5] = 0;
@@ -507,19 +526,23 @@ static void bake(const float p[3], const float n[3], int leaf, float out[3], flo
     for (int i = 0; i < SKY_RAYS; i++) open += ray_free(so, sky_dirs[i], SKY_RANGE, 0);
     float sky = SKY_FLOOR + (1 - SKY_FLOOR) * (float)open / SKY_RAYS;
     float shade = face_shade(n, leaf);
-    float blk[3];
-    block_light_at(p, n, blk);
+    float blk[3], bc[3];
+    block_light_at(p, n, blk, bcol);
+    {   /* saturated by the strength the tiles keep (R[1]), so they match */
+        double b = lrintf(fmaxf(fmaxf(blk[0], blk[1]), blk[2]) * 255) / 255.0;
+        for (int c = 0; c < 3; c++) bc[c] = (float)block_sat(bcol[0] / 255.0 * 2, bcol[1] / 255.0 * 2, bcol[2] / 255.0 * 2, c, b);
+    }
     /* the coarse cells' block light is one level: the brightest channel */
     prm[0] = (float)open; prm[1] = fmaxf(fmaxf(blk[0], blk[1]), blk[2]);
     float lit[3][3];
     for (int c = 0; c < 3; c++) {
         for (int k = 0; k < 2; k++) {
-            float l = SKY_COL[c] * sky + BLOCK_DAY * BLOCK_COL[c] * blk[c] + (k ? 0 : SUN_COL[c] * sun);
+            float l = SKY_COL[c] * sky + BLOCK_DAY * bc[c] * blk[c] + (k ? 0 : SUN_COL[c] * sun);
             l = l < LIGHT_MIN ? LIGHT_MIN : l > LIGHT_MAX ? LIGHT_MAX : l;
             lit[k][c] = l * shade * ALBEDO;
         }
         /* at full strength, no floor: unlit corners stay 0 */
-        float l = BLOCK_COL[c] * blk[c];
+        float l = bc[c] * blk[c];
         lit[2][c] = (l > BLOCK_MAX ? BLOCK_MAX : l) * shade * ALBEDO;
     }
     /* orthonormal basis (t, b, n) for the underwater samples */
@@ -603,17 +626,19 @@ static lcache_t *lc_find(const uint32_t k[4], int claim) {
 /* bake(), sun_window() and bounce() for p lit as facing n (a leaf face if
  * leaf), through the cache; the bounce rounded as the cache keeps it, so a
  * corner comes out the same either way */
-int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3]) {
+int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
+                 uint8_t bcol[3]) {
     uint32_t k[4];
     lcache_t *e = lcache && lc_key(p, n, leaf, k) ? lc_find(k, 1) : NULL;
     if (e && atomic_load_explicit(&e->state, memory_order_acquire) == 2) {
         memcpy(L, e->L, sizeof e->L);
         memcpy(swin, e->swin, 4);
+        memcpy(bcol, e->bcol, 3);
         for (int k = 0; k < BOUNCE_ANGLES; k++)
             for (int c = 0; c < 3; c++) B[k][c] = e->bq[k][c] / BQ_ONE;
         return e->nwin;
     }
-    bake(p, n, leaf, L[0], L[1], L[2], L[3]);
+    bake(p, n, leaf, L[0], L[1], L[2], L[3], bcol);
     float filt[3];
     int nwin = sun_window(p, n, leaf, swin, filt);
     for (int c = 0; c < 3; c++) L[0][c] = L[1][c] + (L[0][c] - L[1][c]) * filt[c];
@@ -629,6 +654,7 @@ int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], ui
         memcpy(e->key, k, 16);
         memcpy(e->L, L, sizeof e->L);
         memcpy(e->swin, swin, 4);
+        memcpy(e->bcol, bcol, 3);
         memcpy(e->bq, bq, sizeof bq);
         e->nwin = (uint8_t)nwin;
         atomic_store_explicit(&e->state, 2, memory_order_release);

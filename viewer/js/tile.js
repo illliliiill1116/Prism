@@ -6,8 +6,8 @@
 export const CANOPY_A = 8;
 /* The map format this viewer reads (prism's MAP_FORMAT; map.json and each
  * index.json say theirs) and the file a region's tiles are in. */
-export const FORMAT = 1, TILES = "tiles.bin";
-/* An "M3T9" tile payload (prism's tile_payload says how it is packed) at
+export const FORMAT = 2, TILES = "tiles.bin";
+/* An "M3TA" tile payload (prism's tile_payload says how it is packed) at
  * byte off of buf, unpacked per material into its vertices: nq
  * quads, pos int16 x,y,z and the bounce (packBounce), uv uint16 u,v, col
  * COLOR_0 + _SUN + _SUNWIN + _BLK bytes, CS a vertex. Decoded first at CW
@@ -21,14 +21,24 @@ export const LIGHT = Object.fromEntries(Object.entries({
 }).map(([k, v]) => [k, Array.isArray(v) ? v.map(Math.fround) : Math.fround(v)]));
 /* A corner's COLOR_0, _SUN and _BLK into col at o, from what bake() made
  * them of (prism's light_from_par, step for step): sky rays open (of 16)
- * + 32 x wet samples, block light, tint, the quad's shade, light through
- * water and its colour (wa, wc), no sun when its windows are empty. */
-export function lightFromPar(col, o, sky0, blk0, tint, ti, shade, wa, wc, wi, nosun) {
+ * + 32 x wet samples, block light and its colour (bcol at bi, / 255 x 2;
+ * BLOCK_COL without), tint, the quad's shade, light through water and its
+ * colour (wa, wc), no sun when its windows are empty. */
+/* prism's block_sat: a block light's colour (bytes at i, / 255 x 2)
+   saturated by its strength b (doubles, as prism has them) */
+const LSAT_NEAR = 2.0, LSAT_FAR = 4.0;
+function blockSat(bc, i, c, b) {
+    const b0 = bc[i] / 255 * 2, b1 = bc[i + 1] / 255 * 2, b2 = bc[i + 2] / 255 * 2;
+    const y = 0.2126 * b0 + 0.7152 * b1 + 0.0722 * b2, v = c === 0 ? b0 : c === 1 ? b1 : b2;
+    const r = y + (v - y) * (LSAT_NEAR + (LSAT_FAR - LSAT_NEAR) * (1 - b));
+    return r < 0 ? 0 : r;
+}
+export function lightFromPar(col, o, sky0, blk0, bcol, bi, tint, ti, shade, wa, wc, wi, nosun) {
     const L = LIGHT, F = L.SKY_FLOOR;
     const sky = F + (1 - F) * (sky0 & 31) / 16, blk = blk0 / 255, sh = shade / 255 * L.ALBEDO;
     const wet = (sky0 >> 5) / 4, att = wa / 255;
     for (let c = 0; c < 3; c++) {
-        const sc = L.SKY_COL[c], bc = L.BLOCK_COL[c], uc = L.SUN_COL[c];
+        const sc = L.SKY_COL[c], bc = bcol ? blockSat(bcol, bi, c, blk) : L.BLOCK_COL[c], uc = L.SUN_COL[c];
         const base = sc * sky + L.BLOCK_DAY * bc * blk, t = (tint ? tint[ti + c] : 255) / 255 * 0.5;
         let l1 = base < L.LIGHT_MIN ? L.LIGHT_MIN : base > L.LIGHT_MAX ? L.LIGHT_MAX : base;
         let l0 = base + uc > L.LIGHT_MAX ? L.LIGHT_MAX : base + uc;
@@ -47,8 +57,8 @@ export function lightFromPar(col, o, sky0, blk0, tint, ti, shade, wa, wc, wi, no
 export const AXES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 export function decodeTile(buf, off, cont) {
     const dv = new DataView(buf, off);
-    if (dv.getUint32(0, true) !== 0x3954334d) throw new Error("not an M3T9 tile");
-    const ncol = 21;
+    if (dv.getUint32(0, true) !== 0x4154334d) throw new Error("not an M3TA tile");
+    const ncol = 22;
     const nq = [], cols = [];
     for (let m = 0; m < 4; m++) nq.push(dv.getUint32(4 + m * 4, true));
     let p = off + 20 + ncol * 4;
@@ -59,7 +69,7 @@ export function decodeTile(buf, off, cont) {
     }
     const u8 = c => new Uint8Array(buf, cols[c][0], cols[c][1]);
     const mode = u8(0), hit = u8(1), dirs = u8(2), lit = u8(7), emits = u8(8), wins = u8(9), blks = u8(10);
-    const [shades, skys, bqs, tints, watt, wcol, win2, bamps, bncs, pflags] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map(u8);
+    const [shades, skys, bqs, tints, watt, wcol, win2, bamps, bncs, pflags, bcols] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].map(u8);
     const lens = new Uint16Array(buf, cols[3][0], cols[3][1] >> 1), edge = new Int16Array(buf, cols[4][0], cols[4][1] >> 1);
     const p0 = new Uint16Array(buf, cols[5][0], cols[5][1] >> 1), uvs = new Uint16Array(buf, cols[6][0], cols[6][1] >> 1);
     /* the last colours at a corner of an axis-aligned quad, by position and
@@ -150,7 +160,8 @@ export function decodeTile(buf, off, cont) {
                         if (h & 32) { col[o + 12] = blks[iBlk++]; col[o + 13] = blks[iBlk++]; col[o + 14] = blks[iBlk++]; }
                     } else {
                         const s0 = skys[iSky++], nosun = sun || (col[o + 8] > col[o + 9] && col[o + 10] > col[o + 11]);
-                        lightFromPar(col, o, s0, h & 32 ? bqs[iBq++] : 0, h & 64 ? tints : null, iTint, shade, s0 >> 5 ? watt[iWa] : 0, wcol, iWa * 3, nosun);
+                        const bi = h & 32 ? 3 * iBq : 0;
+                        lightFromPar(col, o, s0, h & 32 ? bqs[iBq++] : 0, h & 32 ? bcols : null, bi, h & 64 ? tints : null, iTint, shade, s0 >> 5 ? watt[iWa] : 0, wcol, iWa * 3, nosun);
                         if (h & 64) iTint += 3;
                         if (s0 >> 5) iWa++;
                     }

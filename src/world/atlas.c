@@ -67,6 +67,36 @@ void tex_filt(const canvas_t *t, float u0, float v0, float u1, float v1, float o
     for (int k = 0; k < 3; k++) out[k] = n ? (float)(f[k] / n) : 1;
 }
 
+/* The bright texels of the part u0..u1, v0..v1 (16ths) of t, by their
+ * luminance (linear): with thr < 0, the brightest into *mx; else the
+ * linear colour of those at thr or more, weighted by their luminance, added
+ * into sum and their weight into *w, their count into *nb and that of all
+ * the texels into *na. Clear texels are skipped. */
+void tex_glow(const canvas_t *t, float u0, float v0, float u1, float v1, double thr, double *mx, double sum[3], double *w,
+              double *nb, double *na) {
+    uint32_t tw = t->width, h = t->height > t->width ? t->width : t->height;
+    if (u0 > u1) { float k = u0; u0 = u1; u1 = k; }
+    if (v0 > v1) { float k = v0; v0 = v1; v1 = k; }
+    uint32_t x0 = (uint32_t)(u0 / 16 * tw), x1 = (uint32_t)ceilf(u1 / 16 * tw), y0 = (uint32_t)(v0 / 16 * h), y1 = (uint32_t)ceilf(v1 / 16 * h);
+    x1 = x1 > tw ? tw : x1 <= x0 ? x0 + 1 : x1;
+    y1 = y1 > h ? h : y1 <= y0 ? y0 + 1 : y1;
+    for (uint32_t y = y0; y < y1 && y < h; y++) {
+        const uint8_t *row = canvas_row(t, y);
+        for (uint32_t x = x0; x < x1 && x < tw; x++) {
+            if (!row[x * 4 + 3]) continue;
+            float c[3];
+            rgb8_lin(row + x * 4, c);
+            double l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            if (thr < 0) { if (l > *mx) *mx = l; continue; }
+            *na += 1;
+            if (l < thr) continue;
+            for (int k = 0; k < 3; k++) sum[k] += l * c[k];
+            *w += l;
+            *nb += 1;
+        }
+    }
+}
+
 /* tex_slot may realloc slots: always take the index first, never
  * &slots[tex_slot(t)], whose slots can be read before the call moves it. */
 int tex_opaque(const canvas_t *t) {

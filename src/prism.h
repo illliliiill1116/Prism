@@ -89,6 +89,8 @@ typedef struct {
     uint8_t up_lit; /* thin cutout plant (is_plant): lit as if facing up, both sides alike */
     uint8_t jitter; /* the game's random XYZ offset (grass, ferns) */
     uint8_t emit;   /* block light given off, 0..15 */
+    float ecol[3];  /* its colour, as BLOCK_COL is: from its bright texels (see light_colour) */
+    uint8_t glow;   /* COLOR_0's alpha: emit, + 16 x its bright share (0..3), + 64 x its brightness (0..3, see light_colour) */
     uint8_t be_tex; /* its block entity may give it its own texture (banner, player head, decorated pot) */
     uint8_t filters; /* see-through, blended (stained glass, ice): colours light through it by filt */
     float filt[3];   /* the share of light it lets through, per channel, as the light is (sRGB) */
@@ -136,6 +138,8 @@ extern uint32_t atlas_w, atlas_h;
 uint32_t tex_slot(const canvas_t *t);
 int tex_opaque(const canvas_t *t);
 void tex_filt(const canvas_t *t, float u0, float v0, float u1, float v1, float out[3]);
+void tex_glow(const canvas_t *t, float u0, float v0, float u1, float v1, double thr, double *mx, double sum[3], double *w,
+              double *nb, double *na);
 canvas_t build_atlas(void);
 
 /* ---- world/world.c ---- */
@@ -271,9 +275,9 @@ void load_block_entities(const nbt_pool_t *pool, const nbt_tag_t *root);
 extern int occ_top; /* highest grid y holding an occluder */
 #define SKY_RAYS 16
 #define VSTRIDE 24 /* vertex colour bytes: COLOR_0, _SUN, _SUNWIN, _BLK, _BNC, _BAMP (see bounce) */
-#define PSTRIDE 12 /* sky rays open + 32 x wet samples (255: the colours are kept as they are), block
-
-                      light, tint rgb, shade, water: light through it (see bake), its colour rgb */
+#define PSTRIDE 13 /* sky rays open + 32 x wet samples (255: the colours are kept as they are), block
+                      light, tint rgb, shade, water: light through it (see bake), its colour rgb,
+                      the block light's colour rgb (in BCOL_Q) */
 #define THIN_ALPHA 191
 
 #define LEAF_ALPHA 240
@@ -299,7 +303,23 @@ void setup_dirs(void);
 extern int16_t hm_top[HM_W * HM_W], hm_big[HM_BW * HM_BW];
 int ray_free(const float o[3], const float d[3], float maxd, int leaf);
 static const float SUN_COL[3] = { 0.78f, 0.60f, 0.42f }; /* warm, on flat lit ground */
-static const float BLOCK_COL[3] = { 1.50f, 0.88f, 0.38f }; /* torchlight at full brightness */
+static const float BLOCK_COL[3] = { 1.50f, 0.88f, 0.38f }; /* torchlight at full brightness; a light's
+                                                               own colour (ecol) is scaled to it */
+#define BCOL_Q 127.5f /* a block light colour byte: the colour x BCOL_Q */
+/* A block light's colour as it falls: saturated about its luminance by
+ * LSAT_NEAR where the light is at full strength (b, its brightest channel,
+ * 0..1) up to LSAT_FAR where it is faint - a white-hot pool round a lamp
+ * fading out into the lamp's own colour, as a camera sees one. Taken from
+ * the textures (ecol) the colours are pale; this is where they get their
+ * hue. The bake and the tiles' decoders (light_from_par, the viewer's
+ * lightFromPar) work it out alike, in doubles. */
+#define LSAT_NEAR 2.0
+#define LSAT_FAR 4.0
+static inline double block_sat(double bc0, double bc1, double bc2, int c, double b) {
+    double y = 0.2126 * bc0 + 0.7152 * bc1 + 0.0722 * bc2, v = c == 0 ? bc0 : c == 1 ? bc1 : bc2;
+    double r = y + (v - y) * (LSAT_NEAR + (LSAT_FAR - LSAT_NEAR) * (1 - b));
+    return r < 0 ? 0 : r;
+}
 #define BLOCK_DAY 0.5f /* share of it in COLOR_0: daylight drowns it out */
 #define BLOCK_MAX 1.9f
 static const float SKY_COL[3] = { 0.54f, 0.52f, 0.61f }; /* cool, under open sky: a fifth of the 2.5D violet */
@@ -333,10 +353,12 @@ typedef struct {
     float L[5][3];
     uint16_t bq[BOUNCE_ANGLES][3]; /* bounce(), in 1/BQ_ONE */
     uint8_t swin[4], nwin;
+    uint8_t bcol[3]; /* bake()'s block light colour, in BCOL_Q */
 } lcache_t;
 
 extern lcache_t *lcache;
-int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3]);
+int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
+                 uint8_t bcol[3]);
 
 /* ---- light/bounce.c ---- */
 
@@ -450,7 +472,7 @@ int write_glb(const char *path, mbuf_t merged[MAT_COUNT], size_t tile_q0[MAT_COU
 /* The map's format: what map.json and every index.json say they are in
  * ("format"), which the viewer checks. Bump it with any change the viewer
  * of the time could not read. */
-#define MAP_FORMAT 1
+#define MAP_FORMAT 2
 #define TILES_FILE "tiles.bin"
 
 int pack_level_tiles(mbuf_t m0[MAT_COUNT], size_t q0[MAT_COUNT][NTILES + 1], mbuf_t m1[MAT_COUNT],

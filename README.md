@@ -198,6 +198,7 @@ place. Embedded, the same names are `createViewer`'s options.
 | `ev=`, `wb=`, `fstop=`, `mini=1` | Exposure, white balance, aperture, miniature blur |
 | `wave=`, `ripple=` | Plant sway and water ripple strength (0 = still) |
 | `rays=`, `mist=`, `stars=`, `bloom=`, `sat=` | Light shafts, ground mist, stars, bloom and saturation strength |
+| `glow=` | How bright light-giving blocks are (5) |
 | `shadow=0` | No live shadow map, only the baked shadows |
 | `sunspeed=` | How fast the day goes by with **T**, in degrees a second (1: a day in 6 minutes) |
 | `pr=`, `budget=` | Fixed pixel ratio; most quads drawn, in millions (8; 2 on a phone or with 4 GB or less) |

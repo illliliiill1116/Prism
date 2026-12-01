@@ -40,8 +40,8 @@ static void mb_reserve(mbuf_t *m, size_t addv, size_t addi) {
 /* Corners in grid units (TL, TR, BR, BL as the texture sees them), uv in
  * 16ths, rotated by uvrot. Bakes each corner, as if facing up when up_lit,
  * as a leaf face (see LEAF_PASS) when leaf.
- * emit, the block light the block gives off, goes in COLOR_0's alpha (x 17)
- * for the viewer to make its bright texels glow. */
+ * emit, the block's glow (state_t.glow: its light level and how it glows),
+ * goes in COLOR_0's alpha for the viewer to make its bright texels glow. */
 int light_defer;
 
 /* A corner's light into its colours: COLOR_0, _SUN, _SUNWIN, _BLK, _BNC
@@ -49,8 +49,8 @@ int light_defer;
  * if leaf, its tint T (sRGB). */
 static void light_vertex(uint8_t *C, uint8_t *R, const float bp[3], const float nl[3], int leaf, const float T[3]) {
     float L[5][3], B[BOUNCE_ANGLES][3];
-    uint8_t swin[4];
-    int nwin = corner_light(bp, nl, leaf, L, swin, B);
+    uint8_t swin[4], bcol[3];
+    int nwin = corner_light(bp, nl, leaf, L, swin, B, bcol);
     for (int c = 0; c < 3; c++) {
         float v2 = L[1][c] * T[c] * 0.5f, s2 = nwin ? (L[0][c] - L[1][c]) * T[c] * 0.5f : 0;
         C[c] = (uint8_t)(v2 >= 1 ? 255 : v2 * 255 + 0.5f);
@@ -86,7 +86,7 @@ static void light_vertex(uint8_t *C, uint8_t *R, const float bp[3], const float 
     R[5] = (uint8_t)lrintf(shade * 255);
     R[6] = (uint8_t)lrintf(L[3][2] * 255);
     for (int c = 0; c < 3; c++) R[7 + c] = (uint8_t)lrintf(L[4][c] * 255);
-    R[10] = R[11] = 0;
+    memcpy(R + 10, bcol, 3);
 }
 
 static const float UP[3] = { 0, 1, 0 };
@@ -180,7 +180,7 @@ void emit_quad(mbuf_t *m, float q[4][3], const canvas_t *tex, const float uv16[4
         } else
             light_vertex(C, &m->par[m->nv * PSTRIDE], bp, up_lit ? UP : n, leaf, T);
         C[15] = (uint8_t)(hangs | canopy << 1); /* the canopy bit goes to the tile's TC_PFLAG */
-        C[3] = (uint8_t)(emit * 17);
+        C[3] = (uint8_t)emit;
         /* _SUN alpha 0 marks plants, which the viewer's map leaves unshaded,
          * LEAF_ALPHA leaves, which it lights through and leaves to the bake */
         C[7] = up_lit ? 0 : leaf ? LEAF_ALPHA : thin ? THIN_ALPHA : 255;
@@ -406,7 +406,7 @@ static void mesh_far_plant(worker_t *w, int gx, int gy, int gz, const state_t *s
             for (int a = 0; a < 3; a++) pt.fixed[a] *= t[a];
         }
         for (int a = 0; a < 3; a++) pt.fixed[a] *= dim;
-        emit_quad(&w->mb[MAT_OPAQUE], q, tex_white, full_uv, 0, &pt, 1, 0, st->emit, &w->quads);
+        emit_quad(&w->mb[MAT_OPAQUE], q, tex_white, full_uv, 0, &pt, 1, 0, st->glow, &w->quads);
     }
 }
 
@@ -477,7 +477,7 @@ static void mesh_block_inner(worker_t *w, int gx, int gy, int gz, uint16_t id) {
             if (!own) face_paint(st, fc, &pt); /* else already coloured (a banner's dyes) */
             float uv16[4] = { fc->u0, fc->v0, fc->u1, fc->v1 };
             const canvas_t *tex = own ? own : fc->texture;
-            emit_quad(&w->mb[mat_for(tex)], q, tex, uv16, fc->uvrot, &pt, st->up_lit, st->leaves, st->emit, &w->quads);
+            emit_quad(&w->mb[mat_for(tex)], q, tex, uv16, fc->uvrot, &pt, st->up_lit, st->leaves, st->glow, &w->quads);
         }
     }
 }
