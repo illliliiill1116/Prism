@@ -86,7 +86,31 @@ int main(void) {
     CHECK(seen == num_chunks, "for_each_chunk visits exactly num_chunks chunks");
     CHECK(failed == 0, "no chunks fail to parse");
 
+    /* The file cut right after the last chunk's payload, without the
+     * padding to a whole sector: the chunk still reads */
+    mca_chunk_loc_t last_loc = {0};
+    int last_x = 0, last_z = 0;
+    for (int i = 0; i < 1024; i++) {
+        mca_chunk_loc_t l;
+        if (mca_region_get_loc(&region, i % 32, i / 32, &l) == MCA_OK && mca_chunk_present(&l) &&
+            l.sector_offset > last_loc.sector_offset) { last_loc = l; last_x = i % 32; last_z = i / 32; }
+    }
+    const uint8_t *p = region.map + (size_t)last_loc.sector_offset * 4096;
+    size_t payload_end = (size_t)last_loc.sector_offset * 4096 + 4 +
+                         ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
+    CHECK(payload_end % 4096 != 0 && payload_end < region.map_len, "the last chunk ends inside its sector");
     mca_region_close(&region);
+
+    CHECK(truncate(path, (off_t)payload_end) == 0, "the region file is cut after the last payload");
+    r = mca_region_open(path, &region);
+    CHECK(r == MCA_OK, "the unpadded region file opens");
+    if (r == MCA_OK) {
+        r = mca_region_parse_chunk(&region, last_x, last_z, &pool, &root);
+        CHECK(r == MCA_OK, "the last chunk of an unpadded file parses");
+        if (r == MCA_OK) nbt_pool_free(&pool);
+        mca_region_close(&region);
+    }
+
     remove(path);
 
     if (failures == 0) {

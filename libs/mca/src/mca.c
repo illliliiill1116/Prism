@@ -90,10 +90,13 @@ mca_result_t mca_region_parse_chunk(const mca_region_t *region, int local_x, int
     size_t byte_offset = (size_t)loc.sector_offset * SECTOR_SIZE;
     size_t sector_bytes = (size_t)loc.sector_count * SECTOR_SIZE;
     if (byte_offset + 5 > region->map_len) return MCA_ERR_BOUNDS;
-    if (byte_offset + sector_bytes > region->map_len) return MCA_ERR_BOUNDS;
 
+    /* The payload has to fit its sectors and the file, but the last
+     * chunk's sectors need not: a file whose end is not padded to a whole
+     * sector (as some tools write them) loads in the game. */
     uint32_t payload_len = rd_u32be(region->map + byte_offset);
-    if (payload_len < 1 || byte_offset + 4 + payload_len > region->map_len) return MCA_ERR_BOUNDS;
+    if (payload_len < 1 || 4 + (size_t)payload_len > sector_bytes ||
+        byte_offset + 4 + payload_len > region->map_len) return MCA_ERR_BOUNDS;
 
     uint8_t scheme = region->map[byte_offset + 4];
     int external = scheme & 0x80;
