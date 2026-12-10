@@ -245,6 +245,7 @@ static inline int is_cave(int x, int y, int z) {
 int parse_chunk(const mca_region_t *r, int lx, int lz, nbt_pool_t *pool, nbt_tag_t **root);
 void load_chunk(nbt_pool_t *pool, nbt_tag_t *root, int gx0, int gz0);
 long propagate_sky(void);
+long sky_from_cave_y(void);
 long propagate_block(void);
 
 /* ---- world/entities.c ---- */

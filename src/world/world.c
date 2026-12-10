@@ -220,6 +220,48 @@ static inline int sky_block(int x, int y, int z) {
     return !s->shape || s->shape->full_cube;
 }
 
+/* the BFS queue: a ring; full, it doubles (a world over the void lights
+ * everything under it at once) */
+typedef struct { uint32_t *q; size_t cap, h, t; } ring_t;
+static ring_t ring_new(void) {
+    ring_t r = { xmalloc(((size_t)1 << 22) * sizeof(uint32_t)), (size_t)1 << 22, 0, 0 };
+    return r;
+}
+static void ring_push(ring_t *r, size_t i) {
+    if (r->t - r->h == r->cap) r->q = grow_ring(r->q, &r->cap, &r->h, &r->t);
+    r->q[r->t++ & (r->cap - 1)] = (uint32_t)i;
+}
+
+static const int SKY_D[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, 1, 0 } };
+
+/* Breadth first from the seeds in r (at 15), one step's ring at a time: a
+ * voxel is reached first by its shortest way, at 15 - steps / SKY_STEP,
+ * and raised to that where an earlier flood left it lower. Frees r. */
+static long sky_flood(ring_t *r) {
+    long visited = 0, steps = 0;
+    size_t ring = r->t - r->h;
+    while (r->h != r->t) {
+        if (!ring) { steps++; ring = r->t - r->h; }
+        ring--;
+        uint32_t i = r->q[r->h++ & (r->cap - 1)];
+        int x = (int)(i % GW), z = (int)((i / GW) % GW), y = (int)(i / ((size_t)GW * GW));
+        int lv = 15 - (int)((steps + 1) / SKY_STEP);
+        if (lv < 1) break;
+        for (int d = 0; d < 6; d++) {
+            int nx = x + SKY_D[d][0], ny = y + SKY_D[d][1], nz = z + SKY_D[d][2];
+            if (nx < 0 || nz < 0 || nx >= GW || nz >= GW || ny < 0 || ny >= grid_h) continue;
+            if (ny > coltop[nz * GW + nx] || sky_block(nx, ny, nz)) continue;
+            size_t j = gidx(nx, ny, nz);
+            if (((skyl[j >> 1] >> ((j & 1) * 4)) & 15) >= lv) continue;
+            sky_set(j, lv);
+            ring_push(r, j);
+            visited++;
+        }
+    }
+    free(r->q);
+    return visited;
+}
+
 /* Seeds: each column from its top occluder down through what lets the sky
  * in, and open voxels in direct sky light next to an open voxel that is
  * not (under an overhang, at a cave mouth). BFS from there. */
@@ -234,51 +276,44 @@ long propagate_sky(void) {
                 if (occ_at(x, y, z)) { t = y; break; }
             coltop[z * GW + x] = (int16_t)t;
         }
-    size_t qcap = 1 << 22, qh = 0, qt = 0;
-    uint32_t *q = xmalloc(qcap * sizeof *q);
-    /* a ring; full, it doubles (a world over the void lights everything
-     * under it at once) */
-#define PUSH(i) do { if (qt - qh == qcap) q = grow_ring(q, &qcap, &qh, &qt); q[qt++ & (qcap - 1)] = (uint32_t)(i); } while (0)
-    static const int D[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, 1, 0 } };
+    ring_t r = ring_new();
     for (int z = 0; z < GW; z++)
         for (int x = 0; x < GW; x++) {
             int top = coltop[z * GW + x], hi = top;
             for (int d = 0; d < 4; d++) {
-                int nx = x + D[d][0], nz = z + D[d][2];
+                int nx = x + SKY_D[d][0], nz = z + SKY_D[d][2];
                 if (nx < 0 || nz < 0 || nx >= GW || nz >= GW) continue;
                 if (coltop[nz * GW + nx] > hi) hi = coltop[nz * GW + nx];
             }
-            for (int y = top + 1; y <= hi && y < grid_h; y++) PUSH(gidx(x, y, z));
+            for (int y = top + 1; y <= hi && y < grid_h; y++) ring_push(&r, gidx(x, y, z));
             for (int y = top; y >= 0 && !sky_block(x, y, z); y--) {
                 sky_set(gidx(x, y, z), 15);
-                PUSH(gidx(x, y, z));
+                ring_push(&r, gidx(x, y, z));
             }
         }
-    /* breadth first from the seeds, one step's ring at a time: a voxel
-     * is reached first by its shortest way, at level 15 - steps / SKY_STEP */
-    long visited = 0, steps = 0;
-    size_t ring = qt - qh;
-    while (qh != qt) {
-        if (!ring) { steps++; ring = qt - qh; }
-        ring--;
-        uint32_t i = q[qh++ & (qcap - 1)];
-        int x = (int)(i % GW), z = (int)((i / GW) % GW), y = (int)(i / ((size_t)GW * GW));
-        int lv = 15 - (int)((steps + 1) / SKY_STEP);
-        if (lv < 1) break;
-        for (int d = 0; d < 6; d++) {
-            int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
-            if (nx < 0 || nz < 0 || nx >= GW || nz >= GW || ny < 0 || ny >= grid_h) continue;
-            if (ny > coltop[nz * GW + nx] || sky_block(nx, ny, nz)) continue;
-            size_t j = gidx(nx, ny, nz);
-            if ((skyl[j >> 1] >> ((j & 1) * 4)) & 15) continue;
-            sky_set(j, lv);
-            PUSH(j);
-            visited++;
+    return sky_flood(&r);
+}
+
+/* The open air at cave_y and over it is not a cave, nor what is under it
+ * within the sky's reach, however far from the sky itself: a bridge, a
+ * ship or a giant statue standing over the ground roofs the air under it,
+ * which the light from its sides could not reach, and read as caves the
+ * ground under them was cut out of the mesh. A cave's roof is under that
+ * line. Run once cave_y is known (see bake_region), from each open voxel
+ * at the line that is not already in direct sky light. */
+long sky_from_cave_y(void) {
+    int line = cave_y - grid_y0;
+    if (line < 0 || line >= grid_h) return 0;
+    ring_t r = ring_new();
+    for (int z = 0; z < GW; z++)
+        for (int x = 0; x < GW; x++) {
+            if (line > coltop[z * GW + x] || sky_block(x, line, z)) continue;
+            size_t i = gidx(x, line, z);
+            if (((skyl[i >> 1] >> ((i & 1) * 4)) & 15) == 15) continue;
+            sky_set(i, 15);
+            ring_push(&r, i);
         }
-    }
-#undef PUSH
-    free(q);
-    return visited;
+    return sky_flood(&r);
 }
 
 /* Brightest first, so each voxel is written once, with its final level. */

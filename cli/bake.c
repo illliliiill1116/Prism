@@ -140,6 +140,7 @@ int bake_region(const char *rdir, int c0x, int c0z, const char *out, int nthread
      * water (an old superflat one at y 5) would lose every closed room of
      * its buildings to it, so it follows the water down, never up */
     cave_y = sea_cols && sea - 7 < CAVE_Y ? sea - 7 : CAVE_Y;
+    sky_from_cave_y();
     double t_load = now_s();
     plat_mkdir(out);
     /* the atlas URL carries its content hash, so a browser never pairs a
