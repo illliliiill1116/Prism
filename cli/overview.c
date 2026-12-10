@@ -114,6 +114,7 @@ int cmd_overview(int argc, char **argv) {
             window_part[2] = qx + Q - 1 + MARGIN / 16;
             window_part[3] = qz + Q - 1 + MARGIN / 16;
             window_load(rdir, qx - BACK, qz - BACK, &atlas, &lit, &emitters);
+            sky_from_cave_y(); /* as the bake: the air under a structure is no cave */
             /* only below ymin: the world around stays, so the edges aren't cut */
             int g = chunks_loaded ? ground_of(qx, qz) : INT_MAX, cut = ymin;
             if (g < ground) ground = g;

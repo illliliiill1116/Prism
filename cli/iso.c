@@ -107,6 +107,7 @@ int cmd_iso(int argc, char **argv) {
             canvas_t atlas;
             long lit, emitters;
             window_load(rdir, vx >= 0 ? cx - BACK : cx - 1, vz >= 0 ? cz - BACK : cz - 1, &atlas, &lit, &emitters);
+            sky_from_cave_y(); /* as the bake: the air under a structure is no cave */
             window_clear_outside(x0, z0, x1, z1, ymin);
             double b = now_s();
             lod_mode = 0;
