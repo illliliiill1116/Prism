@@ -252,6 +252,12 @@ float sunWindows(vec4 sunwin) {
 	w.yw = mix(w.yw, vec2(264.0), step(vec2(252.0), w.yw));
 	return max(sunIn(w.x, w.y), sunIn(w.z, w.w));
 }`;
+    /* A face's normal from how its position changes across the pixel. Taken
+     * from the position less the camera's (vEye), which is small up close:
+     * the world position far out (x 16000) is a float good to a thousandth
+     * of a block, as much as it moves across a pixel there, and the normal
+     * from it wobbled pixel to pixel - a fine grain over sunlit faces. */
+    const FACE_GLSL = `vec3 faceCross() { return cross(dFdx(vEye), dFdy(vEye)); }`;
     const SUN_VERT = `attribute vec4 sun, sunwin, blk;
 attribute float bb;
 uniform float uSunT;
@@ -259,7 +265,7 @@ uniform vec3 uSunGain, uSkyCol;
 uniform float uBlkGain;
 ${WAVE > 0 ? WAVE_GLSL : "vec3 sway() { return vec3(0.0); }"}
 centroid varying vec3 vSunAdd;
-varying vec3 vWPos;
+varying vec3 vWPos, vEye;
 varying float vPlant, vLeaf;
 ${SUN_WIN_GLSL}`;
     const SUN_VERT_MAIN = `{
@@ -268,19 +274,21 @@ ${SUN_WIN_GLSL}`;
 	vPlant = 1.0 - sun.a;
 	vLeaf = step(abs(sun.a - ${LEAF_A.toFixed(4)}), 0.02);
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+	vEye = vWPos - cameraPosition;
 }`;
     const SUN_FRAG = `centroid varying vec3 vSunAdd;
-varying vec3 vWPos;
+varying vec3 vWPos, vEye;
 varying float vPlant, vLeaf;
 uniform vec3 uSun;
+${FACE_GLSL}
 float sunDiffuse() {
 	vec3 N = vec3(0.0, 1.0, 0.0);
 	if (vPlant < 0.5) {
-		vec3 Nc = cross(dFdx(vWPos), dFdy(vWPos));
+		vec3 Nc = faceCross();
 		float Nl = length(Nc);
 		if (Nl < 1e-9) return 0.0;
 		N = Nc / Nl;
-		if (dot(N, cameraPosition - vWPos) < 0.0) N = -N;
+		if (dot(N, vEye) > 0.0) N = -N;
 	}
 	return clamp(dot(N, uSun) / ${SUN_REF}, 0.0, 1.3);
 }
@@ -296,9 +304,9 @@ vec3 sunLight() {
 	vec3 sa = max(vSunAdd, 0.0);
 	if (vPlant > 0.5) return sa * (sunDiffuse() + ${(PLANT_SSS / SUN_REF).toFixed(4)} * throughLeaf(sa));
 	if (vLeaf < 0.5) return vSunAdd * sunDiffuse();
-	vec3 Nc = cross(dFdx(vWPos), dFdy(vWPos));
+	vec3 Nc = faceCross();
 	float Nl = length(Nc), d = Nl < 1e-9 ? 0.0 : dot(Nc / Nl, uSun);
-	if (dot(Nc, cameraPosition - vWPos) < 0.0) d = -d;
+	if (dot(Nc, vEye) > 0.0) d = -d;
 	float sss = ${LEAF_SIDE.toFixed(3)} + ${(LEAF_BACK - LEAF_SIDE).toFixed(3)} * max(-d, 0.0);
 	return sa * (max(d, 0.0) + sss * throughLeaf(sa)) / ${SUN_REF};
 }`;
@@ -418,7 +426,7 @@ float penTap(sampler2D tShadow, sampler2D tPlant, vec3 s, vec2 slope, vec2 o, fl
 }
 /* 0..1: how much a blocker that starts less than ${NEAR1} blocks towards the sun hides it, by one map pair */
 float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uShadowMat) {
-	vec3 Nc = cross(dFdx(vWPos), dFdy(vWPos));
+	vec3 Nc = faceCross();
 	float Nl = length(Nc);
 	if (Nl < 1e-9) return 0.0;
 	vec3 N = Nc / Nl;
@@ -435,7 +443,7 @@ float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uS
 	/* a lit face meets itself in the map: compare each tap with this
 	   face's own plane there (its depth slope across the map), plus a
 	   little */
-	vec3 sx = dFdx(s), sy = dFdy(s);
+	vec3 sx = 0.5 * (mat3(uShadowMat) * dFdx(vEye)), sy = 0.5 * (mat3(uShadowMat) * dFdy(vEye));
 	float det = sx.x * sy.y - sx.y * sy.x;
 	vec2 slope = vPlant < 0.5 && abs(det) > 1e-14 ? vec2(sx.z * sy.y - sx.y * sy.z, sx.x * sy.z - sx.z * sy.x) / det : vec2(0.0);
 	float bias = vPlant > 0.5 ? ${PLANT_BIAS.toFixed(2)} : 0.01 + uShadowTexel * 0.5;
@@ -644,7 +652,7 @@ vec4 reflectScene(vec3 P, vec3 R, vec3 Rs) {
             Object.assign(sh.uniforms, rippleU);
             sh.vertexShader = sh.vertexShader
                 .replace("#include <common>", `#include <common>
-varying vec3 vWPos;
+varying vec3 vWPos, vEye;
 varying float vSunVis;
 attribute vec4 blk, sunwin;
 uniform vec3 uSkyCol;
@@ -652,12 +660,14 @@ uniform float uBlkGain, uSunT;
 ${SUN_WIN_GLSL}`)
                 .replace("#include <project_vertex>", `#include <project_vertex>
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+	vEye = vWPos - cameraPosition;
 	vSunVis = sunWindows(sunwin);
 	vColor.rgb = max(vColor.rgb - ${BLOCK_DAY.toFixed(2)} * blk.rgb, 0.0) * uSkyCol + blk.rgb * uBlkGain;`);
             sh.fragmentShader = sh.fragmentShader
                 .replace("#include <common>", `#include <common>
-varying vec3 vWPos;
+varying vec3 vWPos, vEye;
 varying float vSunVis;
+${FACE_GLSL}
 uniform vec3 uZenith, uHorizon, uSun, uSunGain;
 uniform float uLinBlend, uGlint;
 ${RIPPLE > 0 ? RIPPLE_GLSL : ""}
@@ -666,9 +676,9 @@ ${WATER_SCENE_GLSL}`)
                 /* no texture: the vanilla water texture's pattern read as fake ripples */
                 .replace("#include <map_fragment>", "")
                 .replace("#include <color_fragment>", `diffuseColor.rgb = pow(vColor.rgb * 2.0, vec3(2.2)) * 0.6;
-	vec3 V = normalize(cameraPosition - vWPos);
+	vec3 V = normalize(-vEye);
 	/* an edge-on or sub-pixel triangle has parallel derivatives: no normal */
-	vec3 Nc = cross(dFdx(vWPos), dFdy(vWPos));
+	vec3 Nc = faceCross();
 	float Nl = length(Nc);
 	vec3 N = Nl > 1e-6 ? Nc / Nl : vec3(0.0, 1.0, 0.0);
 	/* face the viewer; flipping on N.y made side faces flip per pixel */
@@ -677,7 +687,7 @@ ${WATER_SCENE_GLSL}`)
 	float rv = 0.0; /* the spread of the slopes under the pixel (see RIPPLE) */
 	vec3 Nr = N; /* what bends the view of what is under (see REFR_FOOT) */
 ${RIPPLE > 0 ? `	/* the top (flowing water's slopes too), seen from above: rippled */
-	vec2 wdx = dFdx(vWPos.xz), wdy = dFdy(vWPos.xz);
+	vec2 wdx = dFdx(vEye.xz), wdy = dFdy(vEye.xz);
 	if (N.y > 0.5) {
 		vec4 g = ripple(vWPos.xz, wdx, wdy);
 		rv = g.w;
