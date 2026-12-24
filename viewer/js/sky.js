@@ -12,7 +12,7 @@
 import * as THREE from "three";
 
 export function setupSky(app) {
-    const { NIGHT_HORIZON, NIGHT_REFL_HIGH, NIGHT_REFL_LOW, NIGHT_ZENITH, RAYS, RAY_FAR, RAY_GLSL, SKY_SUN, SUN_COL,
+    const { HAZE_AZ, NIGHT_HORIZON, NIGHT_REFL_HIGH, NIGHT_REFL_LOW, NIGHT_ZENITH, RAYS, RAY_FAR, RAY_GLSL, SKY_SUN, SUN_COL,
             SUN_TILT, q, rayU, scene, skyU } = app;
     /* The sky's colour by single scattering (Nishita): along the view ray,
      * sunlight that reached each point through the air, scattered towards the
@@ -32,7 +32,7 @@ export function setupSky(app) {
     const ozone = h => Math.max(0, 1 - Math.abs(h - ATM.OH) / ATM.OW);
     /* extinction of channel c over air (Rayleigh, Mie, ozone) */
     const ext = (c, r, m, o) => ATM.BR[c] * r + ATM.BM * 1.1 * m + ATM.BO[c] * o;
-    const EXPOSURE = 1.6;
+    const EXPOSURE = 1.6, DUSK = [1.25, 0.62, 0.70];
     const SKY_W = 48, SKY_H = 32;
     const skyData = new Uint16Array(SKY_W * SKY_H * 4);
     const skyLut = new THREE.DataTexture(skyData, SKY_W, SKY_H, THREE.RGBAFormat, THREE.HalfFloatType);
@@ -114,13 +114,21 @@ export function setupSky(app) {
         const key = se.toFixed(5) + "/" + n.toFixed(4);
         if (key == atmKey) return;
         atmKey = key;
+        /* Single scattering leaves a sunset's horizon a pale olive yellow,
+           where dust and the light scattered again make it orange to rose:
+           DUSK, over the horizon while the sun is low, most on its side. */
+        const low = 1 - THREE.MathUtils.smoothstep(Math.abs(se), 0.04, 0.4);
         for (let j = 0; j < SKY_H; j++) {
-            const el = lutEl(j), ce = Math.cos(el), dy = Math.sin(el);
+            /* levelled off towards the horizon at the haze's own height over it:
+               the last degree reddens so fast that after sunset it stood as a
+               hard dark band, seen from a height, over the land in the haze */
+            const el = Math.hypot(lutEl(j), 0.025), ce = Math.cos(el), dy = Math.sin(el);
             for (let i = 0; i < SKY_W; i++) {
                 const az = i / (SKY_W - 1) * Math.PI;
                 scatter(ce * Math.cos(az), dy, ce * Math.sin(az), sx, sy, 0, atmTmp);
+                const k = low * (1 - THREE.MathUtils.smoothstep(el, 0, 0.6)) * (0.35 + 0.65 * (0.5 + 0.5 * Math.cos(az)) ** 2);
                 for (let c = 0; c < 3; c++) {
-                    const v = tone(atmTmp[c]);
+                    const v = tone(atmTmp[c] * (1 + (DUSK[c] - 1) * k));
                     skyRaw[(j * SKY_W + i) * 3 + c] = v;
                     skyData[(j * SKY_W + i) * 4 + c] = THREE.DataUtils.toHalfFloat(v);
                 }
@@ -128,6 +136,13 @@ export function setupSky(app) {
             }
         }
         skyLut.needsUpdate = true;
+        /* the haze by the angle off the sun: the LUT's row just over the horizon */
+        const jh = Math.round(Math.sqrt(0.02 / (Math.PI / 2)) * (SKY_H - 1)), nh = NIGHT_HORIZON.clone().convertSRGBToLinear().multiplyScalar(n);
+        HAZE_AZ.forEach((a, k) => {
+            const i = (jh * SKY_W + Math.round(a / 180 * (SKY_W - 1))) * 3;
+            rayU.uHaze.value[k].setRGB(skyRaw[i], skyRaw[i + 1], skyRaw[i + 2]).add(nh);
+        });
+        rayU.uRaySunH.value.set(SKY_SUN.x, SKY_SUN.z);
         /* what the dome is mixed towards below the horizon, the fog, and the water's reflection */
         const add = (src, night, out) => out.setRGB(src[0], src[1], src[2]).add(night.clone().convertSRGBToLinear().multiplyScalar(n));
         add(lutAvg(0.02, atmT2), NIGHT_HORIZON, skyU.uHorizon.value);

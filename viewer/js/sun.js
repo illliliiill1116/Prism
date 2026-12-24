@@ -32,7 +32,8 @@ export function setupSun(app) {
     const SKY_SUN = new THREE.Vector3(); /* the sun itself, for the sky */
     app.lightDeg = 0;
     app.sunDeg = q.has("sun") ? Number(q.get("sun")) : 136.4;
-    const sunU = { uSunT: { value: 0 }, uSunGain: { value: new THREE.Vector3(1, 1, 1) }, uSkyCol: { value: new THREE.Vector3(1, 1, 1) }, uBlkGain: { value: BLOCK_DAY }, uGlint: { value: 1 } };
+    const sunU = { uSunT: { value: 0 }, uSunGain: { value: new THREE.Vector3(1, 1, 1) }, uSkyCol: { value: new THREE.Vector3(1, 1, 1) }, uBlkGain: { value: BLOCK_DAY }, uGlint: { value: 1 },
+                   uPlantSss: { value: 1 } }; /* how much of the light through their blades plants get (see PLANT_SSS) */
 
     /* Sky: a dome by view direction - the atmosphere's LUT (see atmosphere)
      * and the sun with a halo. Drawn last of the opaque things at the far plane, so
@@ -65,6 +66,9 @@ export function setupSun(app) {
         const n = 1 - THREE.MathUtils.smoothstep(up, -0.22, 0.08);
         sunU.uSkyCol.value.set(1, 1, 1).lerp(NIGHT_SKY, n);
         sunU.uBlkGain.value = THREE.MathUtils.lerp(BLOCK_DAY, NIGHT_BLOCK, n);
+        /* by moonlight plants stand out from the ground as by day, but the 2.2
+           curve makes much more of it in the dark: tufts read as white dots */
+        sunU.uPlantSss.value = 1 - n;
         skyU.uNight.value = n;
         app.starRot.setFromMatrix4(app.starRot4.makeRotationAxis(app.STAR_AXIS, -app.sunDeg * Math.PI / 180));
         app.atmosphere(n);

@@ -26,7 +26,7 @@ export const LIGHT = Object.fromEntries(Object.entries({
  * colour (wa, wc), no sun when its windows are empty. */
 /* prism's block_sat: a block light's colour (bytes at i, / 255 x 2)
    saturated by its strength b (doubles, as prism has them) */
-const LSAT_NEAR = 2.0, LSAT_FAR = 4.0;
+const LSAT_NEAR = 2.0, LSAT_FAR = 2.5;
 function blockSat(bc, i, c, b) {
     const b0 = bc[i] / 255 * 2, b1 = bc[i + 1] / 255 * 2, b2 = bc[i + 2] / 255 * 2;
     const y = 0.2126 * b0 + 0.7152 * b1 + 0.0722 * b2, v = c === 0 ? b0 : c === 1 ? b1 : b2;

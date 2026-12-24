@@ -13,8 +13,8 @@ const workerUrl = workerSrc.origin === location.origin ? workerSrc
     : URL.createObjectURL(new Blob([`import ${JSON.stringify(workerSrc.href)};`], { type: "text/javascript" }));
 
 export function setupMap(app) {
-    const { LAYER_OVER, MSAA, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, camera, controls, depthMat, depthMats,
-            draw, fitFog, info, patchCutout, patchLight, patchWater, q, renderer, requestDraw, rippleU, scene, setFx,
+    const { LAYER_FILTER, LAYER_OVER, MSAA, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, camera, controls, depthMat, depthMats,
+            draw, fitFog, info, patchCutout, patchGlass, glassFilter, patchLight, patchWater, q, renderer, requestDraw, rippleU, scene, setFx,
             shadowBox, shadowMeshes, shadowOn, zoomK } = app;
 
     /* ---- map mode ----
@@ -63,6 +63,7 @@ export function setupMap(app) {
         for (const m of mats) {
             if (m.name === "WATER") patchWater(m); else patchLight(m, shadowOn, true);
             if (m.name === "MASK" && MSAA) patchCutout(m, true);
+            if (m.name === "BLEND") patchGlass(m);
         }
         return mats;
     }
@@ -170,7 +171,13 @@ export function setupMap(app) {
      * as it should be. */
     function layerOf(o) {
         if (o.material.name === "WATER" || o.material.name === "BLEND") o.layers.set(LAYER_OVER);
-        if (o.material.name === "BLEND") o.renderOrder = 1;
+        if (o.material.name !== "BLEND") return;
+        o.renderOrder = 1;
+        /* what it does to the scene behind it, before its own face (see glassFilter) */
+        const f = new THREE.Mesh(o.geometry, glassFilter(o.material));
+        f.layers.set(LAYER_FILTER);
+        f.renderOrder = 0.5;
+        o.add(f);
     }
     function addMeshes(t, lod, meshes) {
         t.lod[lod] = meshes;
@@ -401,6 +408,7 @@ export function setupMap(app) {
         for (const m of region.mats) {
             for (const d of depthMats.get(m) || []) if (d) d.dispose();
             depthMats.delete(m);
+            if (m.userData.filter) m.userData.filter.dispose();
             m.dispose();
         }
         region.mats[0].map.dispose();

@@ -54,10 +54,15 @@ export function setupShadows(app) {
      * step resampled every edge and the hard shadows shimmered. Still, the
      * one map is drawn where the sun is. */
     const SUN_STEP = 1;
-    /* [solid, plant, water] maps; the water's (where the sun comes into it,
-       for CAUSTIC_GLSL) needs no fine detail */
+    /* [solid, plant, water, glass] maps; the water's (where the sun comes into
+       it, for CAUSTIC_GLSL) needs no fine detail, nor the glass's: the colour
+       the first glass the sun meets lets through, and its depth in the alpha
+       (a float, so not where a GPU cannot draw to those) */
     const WATER_MAP_SIZE = 1024;
-    const slotRTs = () => [depthRT(), depthRT(), depthRT(WATER_MAP_SIZE)];
+    const glassOn = shadowOn && renderer.extensions.has("EXT_color_buffer_float");
+    const glassRT = () => new THREE.WebGLRenderTarget(glassOn ? WATER_MAP_SIZE : 1, glassOn ? WATER_MAP_SIZE : 1,
+        { type: glassOn ? THREE.FloatType : THREE.UnsignedByteType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+    const slotRTs = () => [depthRT(), depthRT(), depthRT(WATER_MAP_SIZE), glassRT()];
     const shadowSlots = [{ rts: slotRTs(), deg: NaN }, null]; /* the second made when first needed */
     /* The map looks along the sun but is laid out on the ground: a point is
      * pushed along the sun ray to the plane y = shadowY0 and its x, z there
@@ -68,7 +73,7 @@ export function setupShadows(app) {
      * camera itself stays at the origin). */
     const lightCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, SHADOW_RANGE);
     lightCam.matrixWorldAutoUpdate = false;
-    lightCam.layers.enableAll(); /* water too, for its map */
+    lightCam.layers.enable(1); /* LAYER_OVER: water and glass, for their maps (not the glass's filter, LAYER_FILTER) */
     const sunShear = new THREE.Vector2(); /* x, z moved per block up */
     let shadowY0 = 0;
     app.sunMoving = false;
@@ -91,6 +96,8 @@ export function setupShadows(app) {
         tWater: { value: shadowSlots[0].rts[2].depthTexture },
         uShadowMat2: { value: new THREE.Matrix4() }, uShadowMix: { value: 0 },
         uShadowTexel: { value: 1 }, uSun: { value: SUN_DIR },
+        tGlass: { value: shadowSlots[0].rts[3].texture }, tGlass2: { value: shadowSlots[0].rts[3].texture },
+        uGlassOn: { value: 0 }, /* 1: the maps have glass in them */
     };
     const shadowMeshes = new Map(); /* mesh -> [solid, plant] depth materials, null to hide */
     /* The map is drawn SHADOW_SLACK times wider than the view needs and kept
@@ -190,11 +197,14 @@ export function setupShadows(app) {
         shadowU.tThin.value = got[0].rts[0].texture;
         shadowU.tPlant.value = got[0].rts[1].depthTexture;
         shadowU.tWater.value = got[0].rts[2].depthTexture;
+        shadowU.tGlass.value = got[0].rts[3].texture;
         shadowU.uShadowMat.value.copy(got[0].mat);
         const g2 = got[1] || got[0];
         shadowU.tShadow2.value = g2.rts[0].depthTexture;
         shadowU.tThin2.value = g2.rts[0].texture;
         shadowU.tPlant2.value = g2.rts[1].depthTexture;
+        shadowU.tGlass2.value = g2.rts[3].texture;
+        shadowU.uGlassOn.value = got[0].glass || g2.glass ? 1 : 0;
         shadowU.uShadowMat2.value.copy(g2.mat);
         shadowU.uShadowMix.value = got[1] ? (app.lightDeg - d0) / SUN_STEP : 0;
         if (RAYS > 0) { renderRayMaps(d0, want); renderEyeShade(); }
@@ -292,7 +302,10 @@ export function setupShadows(app) {
         /* sunward faces only, of the one-sided solid map; cut-outs cast from both sides */
         for (const [o] of shadowMeshes) if (o.userData.face && o.visible)
             o.material.name === "OPAQUE" ? app.faceCull(o, null, [SUN_DIR.x, SUN_DIR.y, SUN_DIR.z]) : o.geometry.setDrawRange(o.userData.face.q0 * 6, o.userData.quads * 6);
+        sl.glass = false;
+        for (const [o, dm] of shadowMeshes) if (o.userData.vis && dm[3]) sl.glass = glassOn;
         for (const [i, rt] of sl.rts.entries()) {
+            if (i === 3 && !sl.glass) continue;
             for (const [o, dm] of shadowMeshes) { o.visible = o.userData.vis && !!dm[i]; if (dm[i]) o.material = dm[i]; }
             renderer.setRenderTarget(rt);
             renderer.render(scene, lightCam);

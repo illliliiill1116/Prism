@@ -93,6 +93,10 @@ typedef struct {
     uint8_t glow;   /* COLOR_0's alpha: emit, + 16 x its bright share (0..3), + 64 x its brightness (0..3, see light_colour) */
     uint8_t be_tex; /* its block entity may give it its own texture (banner, player head, decorated pot) */
     uint8_t filters; /* see-through, blended (stained glass, ice): colours light through it by filt */
+    /* the hue of light through a filter, deepened (the viewer's GLASS_SAT
+     * does the same to what is seen through it, 1 / 2.2 of it as light here
+     * is taken to the 2.2 on screen) */
+#define FILT_SAT 1.45f
     float filt[3];   /* the share of light it lets through, per channel, as the light is (sRGB) */
     float face_col[6][3]; /* L2: mean texture colour per face direction, linear, fixed tint applied */
     int8_t face_bc[6];    /* L2: biome colour family to multiply by, -1 none */
@@ -315,7 +319,7 @@ static const float BLOCK_COL[3] = { 1.50f, 0.88f, 0.38f }; /* torchlight at full
  * hue. The bake and the tiles' decoders (light_from_par, the viewer's
  * lightFromPar) work it out alike, in doubles. */
 #define LSAT_NEAR 2.0
-#define LSAT_FAR 4.0
+#define LSAT_FAR 2.5
 static inline double block_sat(double bc0, double bc1, double bc2, int c, double b) {
     double y = 0.2126 * bc0 + 0.7152 * bc1 + 0.0722 * bc2, v = c == 0 ? bc0 : c == 1 ? bc1 : bc2;
     double r = y + (v - y) * (LSAT_NEAR + (LSAT_FAR - LSAT_NEAR) * (1 - b));

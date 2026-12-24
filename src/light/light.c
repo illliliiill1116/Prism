@@ -372,7 +372,9 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
                     for (int a = 0; a < 3; a++) d[a] /= dist;
                     float ndl = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
                     if (ndl <= 0) continue;
-                    float l = lvl_curve((e->e - dist) / 15) * (0.3f + 0.7f * ndl);
+                    /* a face turned to it a little more than all, one edge on
+                     * little: the angle is what gives a post its lit side */
+                    float l = fminf(lvl_curve((e->e - dist) / 15) * (0.15f + 0.95f * ndl), 1);
                     if (l * fmaxf(fmaxf(dark[0], dark[1]), dark[2]) < 0.004f) continue;
                     /* in sight of how much of the light's block: a lantern is no
                      * point, and as one, an edge a block or two from it cast a

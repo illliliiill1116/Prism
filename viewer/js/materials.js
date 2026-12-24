@@ -22,7 +22,7 @@
  * as baked.
  */
 import * as THREE from "three";
-import { CANOPY_A } from "./tile.js";
+import { CANOPY_A, LIGHT } from "./tile.js";
 
 export function setupMaterials(app) {
     const { BLOCK_DAY, MSAA, NEAR0, NEAR1, PENUMBRA, PLANT_BIAS, PLANT_CAST, SHADOW_RANGE, SHADOW_SIZE, SUN_DIR, SUN_REF,
@@ -280,6 +280,7 @@ ${SUN_WIN_GLSL}`;
 varying vec3 vWPos, vEye;
 varying float vPlant, vLeaf;
 uniform vec3 uSun;
+uniform float uPlantSss;
 ${FACE_GLSL}
 float sunDiffuse() {
 	vec3 N = vec3(0.0, 1.0, 0.0);
@@ -302,7 +303,7 @@ vec3 throughLeaf(vec3 sa) {
 /* what the sun adds here */
 vec3 sunLight() {
 	vec3 sa = max(vSunAdd, 0.0);
-	if (vPlant > 0.5) return sa * (sunDiffuse() + ${(PLANT_SSS / SUN_REF).toFixed(4)} * throughLeaf(sa));
+	if (vPlant > 0.5) return sa * (sunDiffuse() + ${(PLANT_SSS / SUN_REF).toFixed(4)} * uPlantSss * throughLeaf(sa));
 	if (vLeaf < 0.5) return vSunAdd * sunDiffuse();
 	vec3 Nc = faceCross();
 	float Nl = length(Nc), d = Nl < 1e-9 ? 0.0 : dot(Nc / Nl, uSun);
@@ -506,13 +507,45 @@ float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uS
 	}
 	return mix(k, farK, far) * fade;
 }
+/* The sun through stained glass here, by the glass maps: its colour patches,
+   which move with the sun. The bake has one colour a corner, the mean of all
+   the glass the sun comes through in a day - many panes' is nearly white - so
+   where the map has glass the sun is taken back to its own colour first. */
+uniform sampler2D tGlass, tGlass2;
+uniform float uGlassOn;
+uniform vec3 uSunGain;
+vec4 glassIn(sampler2D tGlass, mat4 uShadowMat) {
+	vec3 s = (uShadowMat * vec4(vWPos, 1.0)).xyz * 0.5 + 0.5;
+	if (max(abs(s.x - 0.5), abs(s.y - 0.5)) >= 0.5) return vec4(0.0);
+	float n = float(textureSize(tGlass, 0).x), d = 1.0 / n;
+	vec2 t = s.xy * n - 0.5, f = fract(t), c = (floor(t) + 0.5) * d;
+	vec4 sum = vec4(0.0);
+	for (int i = 0; i < 4; i++) {
+		vec2 o = vec2(float(i & 1), float(i >> 1));
+		vec4 g = textureLod(tGlass, c + o * d, 0.0);
+		vec2 w = mix(1.0 - f, f, o);
+		/* in front of it by more than the pane itself */
+		if (g.a > 0.0 && (s.z - g.a) * ${SHADOW_RANGE}.0 > 0.3) sum += vec4(g.rgb, 1.0) * (w.x * w.y);
+	}
+	return sum;
+}
+vec3 throughGlass(vec3 sl) {
+	vec4 g = glassIn(tGlass, uShadowMat);
+	if (uShadowMix > 0.0) g = mix(g, glassIn(tGlass2, uShadowMat2), uShadowMix);
+	if (g.a <= 0.0) return sl;
+	vec3 white = vec3(${LIGHT.SUN_COL.map(c => (c / LIGHT.SUN_COL[0]).toFixed(4)).join(", ")}) * uSunGain, k = sl / max(white, 1e-4);
+	return mix(sl, white * max(k.r, max(k.g, k.b)) * g.rgb / g.a, g.a);
+}
 float nearShadow() {
 	float a = nearShadowIn(tShadow, tPlant, tThin, uShadowMat);
 	return uShadowMix > 0.0 ? mix(a, nearShadowIn(tShadow2, tPlant2, tThin2, uShadowMat2), uShadowMix) : a;
 }`)
                 .replace("#include <color_fragment>", `vec3 dark = pow(vColor.rgb * 2.0, vec3(2.2));
 	vec3 sl = sunLight();
-	if (dot(sl, vec3(1.0)) > 0.0) sl *= caustic();
+	if (dot(sl, vec3(1.0)) > 0.0) {
+		sl *= caustic();
+		if (uGlassOn > 0.5) sl = throughGlass(sl);
+	}
 	vec3 lit = dot(sl, vec3(1.0)) > 0.0 ? pow((vColor.rgb + sl) * 2.0, vec3(2.2)) : dark;
 	float shK = 0.0;
 	if (lit != dark && vLeaf < 0.5) { shK = nearShadow(); lit = mix(lit, dark, shK); }
@@ -563,6 +596,70 @@ float plantFade(vec3 p) { return 1.0 - smoothstep(${PLANT_FADE[0].toFixed(1)}, $
 }`);
         };
         mat.alphaToCoverage = true;
+    }
+
+    /* Stained glass, ice: drawn twice, by what glass does to what is behind it
+     * and by the light on its own face. First a filter (glassFilter, a child
+     * of the mesh over the same geometry, see layerOf) multiplies the scene
+     * by the texture's colour: blended over it instead, a bright sky behind a
+     * window came through nearly as white as beside it. The colour is
+     * deepened by GLASS_SAT, as light through real glass is far more so than
+     * the glass's face; the bake does the same to the sun through it (prism's
+     * FILT_SAT). Multiplying needs no order between panes. Then the lit face
+     * over that, GLASS_FACE of its alpha where the texture is see-through, all
+     * of it where it is nearly solid (a window's lead, ice). */
+    const GLASS_SAT = 3.2, GLASS_FACE = 0.3;
+    /* what a texel of glass lets through, linear */
+    const GLASS_GLSL = `vec3 glassTint(vec4 t) {
+	vec3 c = mix(vec3(1.0), pow(t.rgb, vec3(1.0 / 2.2)), t.a);
+	float m = max(max(c.r, max(c.g, c.b)), 1e-3);
+	return pow(c / m, vec3(${GLASS_SAT.toFixed(2)})) * pow(m, 0.8);
+}`;
+    /* the glass map: that, as the baked light is (to the 1 / 2.2), and the depth */
+    function glassDepth(m) {
+        return new THREE.ShaderMaterial({
+            uniforms: { map: { value: m.map } }, side: THREE.DoubleSide,
+            vertexShader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+            fragmentShader: `uniform sampler2D map;
+varying vec2 vUv;
+${GLASS_GLSL}
+void main() { gl_FragColor = vec4(pow(glassTint(texture2D(map, vUv)), vec3(1.0 / 2.2)), gl_FragCoord.z); }`,
+        });
+    }
+    function patchGlass(mat) {
+        const prev = mat.onBeforeCompile;
+        mat.onBeforeCompile = (sh, r) => {
+            if (prev) prev(sh, r);
+            sh.fragmentShader = sh.fragmentShader.replace("#include <alphatest_fragment>",
+                `diffuseColor.a *= mix(${GLASS_FACE.toFixed(2)}, 1.0, smoothstep(0.55, 0.9, diffuseColor.a));`);
+        };
+    }
+    function glassFilter(mat) {
+        return mat.userData.filter ||= new THREE.ShaderMaterial({
+            name: "FILTER", side: THREE.DoubleSide, transparent: true, depthWrite: false, fog: true,
+            uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), map: { value: mat.map } },
+            blending: THREE.CustomBlending, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor,
+            blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
+            vertexShader: `varying vec2 vUv;
+varying float vDepth;
+void main() {
+	vUv = uv;
+	vec4 p = modelViewMatrix * vec4(position, 1.0);
+	vDepth = -p.z;
+	gl_Position = projectionMatrix * p;
+}`,
+            fragmentShader: `uniform sampler2D map;
+${GLASS_GLSL}
+uniform float fogNear, fogFar;
+varying vec2 vUv;
+varying float vDepth;
+void main() {
+	vec3 c = glassTint(texture2D(map, vUv));
+	/* what is behind far glass is haze already */
+	gl_FragColor = vec4(mix(c, vec3(1.0), smoothstep(fogNear, fogFar, vDepth)), 1.0);
+	#include <colorspace_fragment>
+}`,
+        });
     }
 
     /* With the effects, the scene is drawn in two parts (SplitRenderPass): all
@@ -701,7 +798,8 @@ ${RIPPLE > 0 ? `	/* the top (flowing water's slopes too), seen from above: rippl
 	float F = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);
 	vec3 R = reflect(-V, N);
 	/* a reflection pointing into the water (a ripple's back seen edge on) mirrors the horizon */
-	vec3 sky = mix(uHorizon, uZenith, clamp(R.y * 1.2, 0.0, 1.0));
+	/* low down the horizon as it is that way: a sunset lies on the water under it */
+	vec3 sky = mix(mix(uHorizon, hazeAt(R.xz), 0.6), uZenith, clamp(R.y * 1.2, 0.0, 1.0));
 	/* the glint: a sharp core in a softer lobe, each widened (and dimmed as
 	   much) by the slopes the pixel takes in - a reflection turns twice as
 	   far as its normal - so far off it spreads into the sun's path */
@@ -806,6 +904,10 @@ void main() {
     }
     function depthMat(m) {
         if (m.name === "WATER") return [null, null, waterDepthMat];
+        if (m.name === "BLEND") {
+            if (!depthMats.has(m)) depthMats.set(m, [null, null, null, glassDepth(m)]);
+            return depthMats.get(m);
+        }
         if (m.name !== "OPAQUE" && m.name !== "MASK") return [null, null, null];
         if (!depthMats.has(m)) depthMats.set(m, m.name === "OPAQUE"
             ? [solidDepth(), null, null]
@@ -819,6 +921,6 @@ void main() {
         fragmentShader: "void main() { gl_FragColor = vec4(0.0); }",
     });
 
-    Object.assign(app, { PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, updateWaves,
+    Object.assign(app, { PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,
                        patchLight, patchWater, rippleU, waterMats, waterU, waveU });
 }

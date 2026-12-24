@@ -35,12 +35,18 @@ export function setupAir(app) {
     const MIST = q.has("mist") ? Number(q.get("mist")) || 0 : 1;
     const RAYS = q.has("rays") ? Number(q.get("rays")) : 1;
     const RAY_STEPS = 16, RAY_FAR = 64, RAY_DENS = 0.00072;
+    /* The haze far off is the sky's light scattered on the way, so it takes the
+     * horizon's colour the way it is seen: gold towards a low sun, blue away
+     * from it. Straight down, where there is no way, the mean of all round. */
+    const HAZE_AZ = [0, 20, 50, 100, 180];
     const rayU = {
         tRay: { value: null }, uRayMat: { value: new THREE.Matrix4() }, uRayOn: { value: 0 }, uRayRange: { value: 1 }, tEye: { value: null },
         tRay2: { value: null }, uRayMat2: { value: new THREE.Matrix4() }, uRayMix: { value: 0 },
         uRayHere: { value: 1 }, /* 1: in the materials' haze (FX off); 0: ShaftPass does it */
+        uRaySunH: { value: new THREE.Vector2(1, 0) }, /* the sun's bearing, x and z (not the moon's: SUN_DIR is hers by night) */
         uRayCol: { value: new THREE.Color(0, 0, 0) }, uRaySun: { value: SUN_DIR },
         uMistY: { value: MIST_Y }, uMist: { value: MIST },
+        uHaze: { value: HAZE_AZ.map(() => new THREE.Color()) }, /* the horizon's colour at those angles off the sun (atmosphere) */
     };
     /* 0..1, how shaded the eye is (see eyeShade): worked out once a frame into a
      * 1x1 target (renderEyeShade), the same for every pixel */
@@ -103,7 +109,7 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
 	   offset is interleaved gradient noise over blocks */
 	vec2 q = floor(gl_FragCoord.xy * 0.5), par = mod(floor(gl_FragCoord.xy), 2.0);
 	float j = fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))) + (par.x + 2.0 * par.y) * 0.25);
-	float sum = 0.0;
+	float sum = 0.0, all = 0.0;
 	for (int i = 0; i < ${RAY_STEPS}; i++) {
 		/* t = len x^2: the step's length is its share of the ray */
 		float x = (float(i) + j) / ${RAY_STEPS}.0, ds = len * 2.0 * x / ${RAY_STEPS}.0;
@@ -116,8 +122,13 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
 			vis = mix(1.0, v, useMap);
 		}
 		float mist = exp(-clamp((p.y - uMistY) / ${MIST_H.toFixed(1)}, 0.0, 40.0)); /* as fog_fragment's */
-		sum += vis * (1.0 + 5.0 * uMist * mist) * ds;
+		float w = (1.0 + 5.0 * uMist * mist) * ds;
+		sum += vis * w; all += w;
 	}
+	/* What makes a shaft is lit air against dark. Where all the air along the
+	   ray is lit it is only a veil, which greyed the view out of any shade: as
+	   much as half off, by the share that is lit (never brighter for less) */
+	sum *= 1.0 - 0.5 * sum / max(all, 1e-6);
 	return uRayCol * phase * sum * shade * ${(RAY_DENS * RAYS).toFixed(6)};
 }`;
     /* Haze: distance fog (past what the camera is looking at, however far out
@@ -135,8 +146,17 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
     FOG.fog_pars_fragment = `#ifdef USE_FOG
 uniform vec3 fogColor;
 uniform float fogNear, fogFar;
+uniform vec3 uHaze[${HAZE_AZ.length}];
 varying float vFogDepth;
 varying vec3 vFogWorld;
+uniform vec2 uRaySunH;
+/* the horizon's colour towards v (HAZE_AZ) */
+vec3 hazeAt(vec2 v) {
+	float l = length(v) * length(uRaySunH), a = l > 1e-6 ? degrees(acos(clamp(dot(v, uRaySunH) / l, -1.0, 1.0))) : 90.0;
+	vec3 c = uHaze[0];
+${HAZE_AZ.slice(1).map((a, i) => `	c = mix(c, uHaze[${i + 1}], smoothstep(${HAZE_AZ[i].toFixed(1)}, ${a.toFixed(1)}, a));`).join("\n")}
+	return c;
+}
 ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
 #endif`;
     FOG.fog_fragment = `#ifdef USE_FOG
@@ -155,7 +175,9 @@ ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
 		float fogFactor = 1.0 - (1.0 - smoothstep(fogNear, fogFar, vFogDepth)) * (1.0 - mist);
 		float Y = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
 		gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(Y), fogFactor * 0.6);
-		gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, fogFactor);
+		vec3 haze = hazeAt(rd.xz);
+		haze = mix(fogColor, haze, smoothstep(0.1, 0.5, length(rd.xz) / max(length(rd), 1e-3)));
+		gl_FragColor.rgb = mix(gl_FragColor.rgb, haze, fogFactor);
 		${RAYS > 0 ? "if (uRayHere > 0.5) gl_FragColor.rgb += quadMean(lightShafts(cameraPosition, vFogWorld));" : ""}
 	}
 #endif`;
@@ -204,5 +226,5 @@ ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
     mistBtn.addEventListener("click", () => { mistBtn.blur(); setMist(!(rayU.uMist.value > 0)); });
     app.on(app.keys, "keydown", e => { if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) setMist(!(rayU.uMist.value > 0)); });
 
-    Object.assign(app, { EYE_GLSL, MIST_Y, setMist, RAYS, RAY_FAR, RAY_GLSL, fitFog, lookDist, patchFog, rayU });
+    Object.assign(app, { EYE_GLSL, HAZE_AZ, MIST_Y, setMist, RAYS, RAY_FAR, RAY_GLSL, fitFog, lookDist, patchFog, rayU });
 }

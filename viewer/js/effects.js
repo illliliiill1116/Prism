@@ -97,7 +97,7 @@ void main() {
      * glass) over it without clearing. Each render resolves the multisampled
      * target into its texture and depth texture, which the second part reads
      * while it draws into the multisampled buffers - no feedback loop. */
-    const LAYER_OVER = 1;
+    const LAYER_OVER = 1, LAYER_FILTER = 2; /* the glass's filter (glassFilter), drawn with the first */
     const dofDepth = { value: null };
     /* the first part of a screen-sized frame, kept for a photo's tiles: its
      * colour, and its depth as view-space z (see WATER_SCENE_GLSL) */
@@ -140,6 +140,7 @@ void main() { float d = texture2D(t, vUv).r; gl_FragColor = vec4(uProj[3][2] / (
             const ac = renderer.autoClear;
             renderer.autoClear = false;
             camera.layers.set(LAYER_OVER);
+            camera.layers.enable(LAYER_FILTER);
             renderer.render(scene, camera);
             renderer.autoClear = ac;
             camera.layers.enableAll();
@@ -473,6 +474,6 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
     }
     app.on(app.keys, "keydown", e => { if (e.code === "KeyF" && !e.ctrlKey && !e.metaKey && !e.altKey) setFx(!app.fx); });
 
-    Object.assign(app, { DOF_MAX, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, setFx, shaftPass, shotBloom,
+    Object.assign(app, { DOF_MAX, LAYER_FILTER, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, setFx, shaftPass, shotBloom,
                        shotFrame, shotGrab, sizeEffects, tiltH, tiltV });
 }

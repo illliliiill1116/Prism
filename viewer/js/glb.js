@@ -5,7 +5,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 export function setupGlb(app) {
-    const { MSAA, depthMat, draw, info, layerOf, patchCutout, patchLight, patchWater, scene, setFx, shadowMeshes,
+    const { MSAA, depthMat, draw, info, layerOf, patchCutout, patchGlass, patchLight, patchWater, scene, setFx, shadowMeshes,
             shadowOn, t0 } = app;
     const loadGlb = url => new GLTFLoader().load(url, gltf => {
         if (app.dead) return;

@@ -429,7 +429,10 @@ static uint32_t intern_named(const nbt_pool_t *pool, const char *name, uint16_t 
             }
             if (blend && area > 0) {
                 s->filters = 1;
-                for (int c = 0; c < 3; c++) s->filt[c] = (float)(f[c] / area);
+                /* deepened, its brightest channel kept: the mean of a glass texture is pale */
+                float m = 1e-3f;
+                for (int c = 0; c < 3; c++) m = fmaxf(m, (float)(f[c] / area));
+                for (int c = 0; c < 3; c++) s->filt[c] = m * dpowf((float)(f[c] / area) / m, FILT_SAT);
             }
         }
         /* the offset type lives in the game's code, not in the jar's data */
