@@ -326,8 +326,17 @@ static int ray_to(const float o[3], const float d[3], float maxd, int tx, int ty
  * game's falls off by steps along the axes, a diamond round each light,
  * so neither it nor its reach may bound what is in sight: that is round.
  * Lights combine as 1 - (1 - a)(1 - b)..., per channel: a light seen
- * through stained glass is coloured by it (the fill is not). */
+ * through stained glass is coloured by it (the fill is not).
+ * The game's light ends at its level in blocks and is next to nothing well
+ * before: a large cave lit by lamps was black between them, with nothing
+ * there for a longer exposure to show. So each has a faint tail besides, out
+ * to TAIL_REACH (a wall of glow lichen lights its cave too), blocked as the rest is. Tails combine by their
+ * fourth powers: many lamps come to little more than the nearest, or a
+ * town's would add up to daylight. */
 #define BLOCK_FILL 0.30f
+#define TAIL_REACH(e) (12 + 1.2f * (e))
+#define TAIL_MAX 30 /* the most of it; within MARGIN */
+#define TAIL_GAIN 0.28f
 
 /* where in a light's block the rays to it end: its middle and eight
  * points towards its corners */
@@ -348,6 +357,7 @@ static float lvl_curve(float l) { return l / (4 - 3 * l); }
 static void block_light_at(const float p[3], const float n[3], float out[3], uint8_t bcol[3]) {
     for (int c = 0; c < 3; c++) out[c] = 0;
     double mix[3] = { 0 }, mw = 0;
+    float tail[3] = { 0 }; /* sums of fourth powers */
     for (int c = 0; c < 3; c++) bcol[c] = (uint8_t)lrintf(BLOCK_COL[c] * BCOL_Q);
     if (!blkl) return;
     float flood = block_flood_at(p, n), dark[3] = { 1, 1, 1 };
@@ -355,8 +365,8 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
     int c0[3], c1[3];
     for (int a = 0; a < 3; a++) {
         int lim = (a == 1 ? EMIT_CH : EMIT_CW) - 1;
-        c0[a] = (int)floorf((o[a] - 15) / EMIT_CELL);
-        c1[a] = (int)floorf((o[a] + 15) / EMIT_CELL);
+        c0[a] = (int)floorf((o[a] - TAIL_MAX) / EMIT_CELL);
+        c1[a] = (int)floorf((o[a] + TAIL_MAX) / EMIT_CELL);
         c0[a] = c0[a] < 0 ? 0 : c0[a];
         c1[a] = c1[a] > lim ? lim : c1[a];
     }
@@ -367,14 +377,37 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
                 for (uint32_t k = emc[c]; k < emc[c + 1]; k++) {
                     const emitter_t *e = &emv[k];
                     float d[3] = { e->x + 0.5f - o[0], e->y + 0.5f - o[1], e->z + 0.5f - o[2] };
-                    float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                    if (dist >= e->e || dist < 1e-4f) continue;
+                    float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], reach = TAIL_REACH(e->e);
+                    if (d2 >= reach * reach) continue;
+                    float dist = sqrtf(d2);
+                    if (dist < 1e-4f) continue;
                     for (int a = 0; a < 3; a++) d[a] /= dist;
                     float ndl = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+                    const state_t *es = &states[gget(e->x, e->y, e->z)];
+                    /* Open flames fill their block: its logs, and the edges of
+                     * what it stands on, are lit whichever way they face. From
+                     * the middle of it alone a campfire's own logs, level with
+                     * that, were the darkest thing around it. */
+                    int in = es->flame && fabsf(p[0] - e->x - 0.5f) < 0.501f && fabsf(p[1] - e->y - 0.5f) < 0.501f &&
+                             fabsf(p[2] - e->z - 0.5f) < 0.501f;
+                    if (in) ndl = 0.4f + 0.6f * fmaxf(ndl, 0);
                     if (ndl <= 0) continue;
                     /* a face turned to it a little more than all, one edge on
                      * little: the angle is what gives a post its lit side */
-                    float l = fminf(lvl_curve((e->e - dist) / 15) * (0.15f + 0.95f * ndl), 1);
+                    float turn = 0.15f + 0.95f * ndl, s = 1 - dist / reach;
+                    float t1 = TAIL_GAIN * e->e / 15 * s * sqrtf(s) * turn, t4 = t1 * t1 * t1 * t1;
+                    if (dist >= e->e) { /* its tail alone; one ray will do */
+                        if (t4 < 0.02f * fminf(fminf(tail[0], tail[1]), tail[2]) || t1 < 0.004f) continue;
+                        float tr[3] = { 1, 1, 1 };
+                        if (!ray_to(o, d, dist + 1, e->x, e->y, e->z, tr)) continue;
+                        for (int c = 0; c < 3; c++) {
+                            tail[c] += t4 * tr[c];
+                            mix[c] += (double)t1 * es->ecol[c];
+                        }
+                        mw += t1;
+                        continue;
+                    }
+                    float l = fminf(lvl_curve((e->e - dist) / 15) * turn, 1);
                     if (l * fmaxf(fmaxf(dark[0], dark[1]), dark[2]) < 0.004f) continue;
                     /* in sight of how much of the light's block: a lantern is no
                      * point, and as one, an edge a block or two from it cast a
@@ -386,23 +419,29 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
                         float tl = sqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
                         for (int a = 0; a < 3; a++) t[a] /= tl;
                         float tr[3] = { 1, 1, 1 };
-                        if (ray_to(o, t, tl + 1, e->x, e->y, e->z, tr)) {
+                        if (in || ray_to(o, t, tl + 1, e->x, e->y, e->z, tr)) {
                             seen++;
                             for (int c = 0; c < 3; c++) lt[c] += tr[c];
                         }
                     }
                     {
-                        const float *ec = states[gget(e->x, e->y, e->z)].ecol;
+                        const float *ec = es->ecol;
                         double wt = l * (0.1 + (lt[0] + lt[1] + lt[2]) / (3.0 * BLK_TAPS));
                         for (int c = 0; c < 3; c++) mix[c] += wt * ec[c];
                         mw += wt;
                     }
                     if (!seen) continue;
-                    for (int c = 0; c < 3; c++) dark[c] *= 1 - l * (lt[c] / BLK_TAPS);
+                    for (int c = 0; c < 3; c++) {
+                        dark[c] *= 1 - l * (lt[c] / BLK_TAPS);
+                        tail[c] += t4 * (lt[c] / BLK_TAPS);
+                    }
                     if ((e->e - dist) / 15 > flood) flood = (e->e - dist) / 15;
                 }
             }
-    for (int c = 0; c < 3; c++) out[c] = 1 - dark[c] * (1 - BLOCK_FILL * lvl_curve(flood));
+    for (int c = 0; c < 3; c++) {
+        float b = 1 - dark[c] * (1 - BLOCK_FILL * lvl_curve(flood)), b2 = b * b;
+        out[c] = fminf(sqrtf(sqrtf(b2 * b2 + tail[c])), 1);
+    }
     if (mw > 0)
         for (int c = 0; c < 3; c++) {
             long q = lrint(mix[c] / mw * BCOL_Q);

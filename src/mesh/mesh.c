@@ -477,7 +477,10 @@ static void mesh_block_inner(worker_t *w, int gx, int gy, int gz, uint16_t id) {
             if (!own) face_paint(st, fc, &pt); /* else already coloured (a banner's dyes) */
             float uv16[4] = { fc->u0, fc->v0, fc->u1, fc->v1 };
             const canvas_t *tex = own ? own : fc->texture;
-            emit_quad(&w->mb[mat_for(tex)], q, tex, uv16, fc->uvrot, &pt, st->up_lit, st->leaves, st->glow, &w->quads);
+            /* a flame glows all over: its red edge is darker than the light
+             * logs under it, which don't (the lowest brightest texel, 3 << 6) */
+            uint8_t glow = st->flame && tex_flame(tex) ? (uint8_t)(st->emit | 3 << 6) : st->glow;
+            emit_quad(&w->mb[mat_for(tex)], q, tex, uv16, fc->uvrot, &pt, st->up_lit, st->leaves, glow, &w->quads);
         }
     }
 }

@@ -385,6 +385,7 @@ export function setupMap(app) {
             app.map.tilesVer++;
             region.state = "in";
             region.fails = 0;
+            app.animRegion(region, idx.anim);
         } catch (e) {
             console.warn(region.base, e);
             info.textContent = `${region.base}: ${why(region.base, e)}`;
@@ -399,6 +400,7 @@ export function setupMap(app) {
         }
     }
     function unloadRegion(region) {
+        app.dropAnim(region);
         for (const t of region.tiles) {
             t.gone = true; /* a level still on its way is dropped when it comes */
             for (let l = 0; l < 3; l++) if (t.lod[l]) dropMeshes(t, l);

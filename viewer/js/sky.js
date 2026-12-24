@@ -5,7 +5,7 @@
  * air, Mie haze), the sun in it; fog and water take their colours from it
  * (?exposure= its brightness). At night a procedural star field with the
  * real sky's brightness and colour spread, twinkling, dimmed and reddened
- * near the horizon, and the Milky Way; it turns with the moon (?stars=
+ * near the horizon, the Milky Way and the air's faint blue glow; it turns with the moon (?stars=
  * brightness, 0 = none). Distance haze plus ground mist low down
  * (?mist=, 0 = none), both greying colour before it fades to the horizon.
  */
@@ -174,7 +174,7 @@ export function setupSky(app) {
     const sky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), new THREE.ShaderMaterial({
         uniforms: { uZenith: skyU.uZenith, uHorizon: skyU.uHorizon, uNight: skyU.uNight, uSun: { value: SKY_SUN }, uSunCol: { value: SUN_COL },
                     uLut: { value: skyLut }, uNightZ: { value: NIGHT_ZENITH.clone().convertSRGBToLinear() }, uNightH: { value: NIGHT_HORIZON.clone().convertSRGBToLinear() },
-                    uStarRot: { value: starRot }, uTime: { value: 0 }, uGalPole: { value: GAL.pole }, uGalCentre: { value: GAL.centre }, ...rayU },
+                    uStarRot: { value: starRot }, uTime: { value: 0 }, uShotK: { value: 1 }, uGalPole: { value: GAL.pole }, uGalCentre: { value: GAL.centre }, ...rayU },
         vertexShader: `varying vec3 vDir;
 void main() {
 	vDir = position;
@@ -183,7 +183,7 @@ void main() {
 }`,
         fragmentShader: `varying vec3 vDir;
 uniform vec3 uZenith, uHorizon, uSun, uSunCol, uNightZ, uNightH;
-uniform float uNight, uTime;
+uniform float uNight, uTime, uShotK;
 uniform sampler2D uLut;
 uniform mat3 uStarRot;
 uniform vec3 uGalPole, uGalCentre;
@@ -221,66 +221,78 @@ vec3 faceDir(int f, vec2 w) {
  * three times as many stars per magnitude fainter, so flux ~ r^-0.8 of a
  * uniform r - most are barely there, a few hundred stand out. Colour from the
  * real spread of star temperatures (most yellow-white), seen only in the
- * bright ones (the eye sees faint light without colour). Points smaller
- * than a pixel at any zoom; only the very brightest bloom, slightly.
- * gain: what dims or crowds them here (the Milky Way's dust, its density). */
-vec3 starLayer(vec3 c, float px, float N, int seed, float f0, float cap, float gain) {
+ * brighter ones (the eye sees faint light without colour). A faint star is a
+ * point, no larger than a pixel; what tells a bright one is more its size and
+ * the halo round it than its white, which every one over 1 has.
+ * share: the part of the cells that have one; gain: what dims them. */
+vec3 starLayer(vec3 c, float px, float N, int seed, float f0, float cap, float share, float gain) {
 	vec3 a = abs(c);
 	int f; vec2 uv;
 	if (a.x >= a.y && a.x >= a.z) { f = c.x > 0.0 ? 0 : 1; uv = c.yz / a.x; }
 	else if (a.y >= a.z) { f = c.y > 0.0 ? 2 : 3; uv = c.xz / a.y; }
 	else { f = c.z > 0.0 ? 4 : 5; uv = c.xy / a.z; }
 	vec2 g = (atan(uv) * 1.2732395 * 0.5 + 0.5) * N, cell = floor(g);
-	float lowk = 1.0 - smoothstep(0.0, 0.6, c.y);
+	float lowk = 1.0 - smoothstep(0.0, 0.6, (c * uStarRot).y);
+	float sg = px * uShotK * 0.42; /* in a large photo as on screen, not a quarter of the light */
 	vec3 sum = vec3(0.0);
 	for (int j = -1; j <= 1; j++)
 		for (int i = -1; i <= 1; i++) {
 			vec2 k = cell + vec2(i, j);
 			if (k.x < 0.0 || k.y < 0.0 || k.x >= N || k.y >= N) continue;
-			vec3 r = rnd3(ivec3(int(k.x), int(k.y), f * 977 + seed));
 			vec3 r2 = rnd3(ivec3(int(k.y) + 5003, int(k.x), f + seed));
+			if (r2.y > share) continue;
+			vec3 r = rnd3(ivec3(int(k.x), int(k.y), f * 977 + seed));
 			vec3 sd = normalize(faceDir(f, (k + 0.05 + 0.9 * r.xy) / N * 2.0 - 1.0));
 			vec3 dv = c - sd;
 			float t2 = dot(dv, dv);
 			float flux = min(f0 * (pow(max(r.z, 1e-6), -0.8) - 1.0), cap) * gain;
 			/* twinkling: the air's slow shimmer, more low down where the light crosses more of it */
 			flux *= 1.0 + (0.05 + 0.25 * lowk) * sin(uTime * (1.1 + 1.4 * r2.y) + r2.z * 60.0) * sin(uTime * (0.6 + 0.8 * r2.z) + r2.y * 31.0);
-			float sg = px * 0.5;
-			float core = exp(-t2 / (2.0 * sg * sg));
-			float glow = max(flux - 0.8, 0.0) * 0.025 * exp(-t2 / (4.5 * px * px));
+			float big = log2(1.0 + flux), sz = sg * (1.0 + 0.35 * big);
+			float core = min(flux, 1.5) * exp(-t2 / (2.0 * sz * sz));
+			float halo = 0.05 * max(flux - 0.25, 0.0) / (1.0 + t2 / (6.0 * sg * sg)) * smoothstep(0.9 / N, 0.0, sqrt(t2));
 			float T = r2.x;
-			vec3 tint = T < 0.10 ? vec3(0.70, 0.80, 1.00) : T < 0.38 ? vec3(0.93, 0.96, 1.00) : T < 0.75 ? vec3(1.00, 0.95, 0.85) :
-			            T < 0.95 ? vec3(1.00, 0.82, 0.62) : vec3(1.00, 0.68, 0.48);
-			tint = mix(vec3(1.0), tint, smoothstep(0.04, 0.5, flux));
-			sum += tint * (flux * core + glow);
+			vec3 tint = T < 0.18 ? vec3(0.58, 0.74, 1.00) : T < 0.45 ? vec3(0.86, 0.92, 1.00) : T < 0.75 ? vec3(1.00, 0.92, 0.76) :
+			            T < 0.93 ? vec3(1.00, 0.76, 0.50) : vec3(1.00, 0.58, 0.36);
+			tint = mix(vec3(0.92, 0.95, 1.0), tint, smoothstep(0.01, 0.25, flux));
+			sum += tint * core + tint * tint * halo;
 		}
 	return sum;
 }
 /* The Milky Way: the disc of our galaxy seen from inside, a band round a
- * great circle, wider and brighter towards its centre. What makes it read as
- * far away rather than as mist: it is mostly stars - a crowd of faint points
- * (a finer star layer, only in the band) over a dim glow of those too faint
- * to resolve - clumped into star clouds and cut by thin dark dust lanes that
- * dim the stars behind them too. In the sky's own frame, so it turns with
+ * great circle, wider and brighter towards its centre. It is a soft glow, of
+ * stars too faint to tell apart: drawn as a crowd of points it was television
+ * snow. Star clouds and the dust before them give it its shape: the noise is
+ * bent by noise, which makes wisps of its round blobs, and dust takes blue
+ * light before red, so the lanes have brown edges. Only a few more faint
+ * stars than elsewhere lie over it. In the sky's own frame, so it turns with
  * the stars. */
+const float GALAXY = 0.11; /* as faint as the eye sees it: at 1, a long exposure's, it took over the sky */
 vec3 milkyWay(vec3 c, float px, out float dust) {
-	vec3 gp = uGalPole, gc = uGalCentre;
-	float b = dot(c, gp);
-	float core = pow(0.5 + 0.5 * dot(c, gc), 5.0);
-	float w = 0.12 + 0.14 * core + 0.04 * (fbm(c * 3.0) - 0.5);
-	float band = exp(-b * b / (w * w));
+	float b = dot(c, uGalPole);
+	float core = pow(0.5 + 0.5 * dot(c, uGalCentre), 4.0);
 	dust = 1.0;
-	if (band < 0.02) return vec3(0.0);
-	float clouds = fbm(c * 9.0);
-	float dens = band * (0.25 + 0.75 * core) * (0.25 + 1.3 * clouds * clouds);
-	/* lanes: thin filaments, the main rift along the middle */
-	float rift = exp(-pow((b - 0.012 + 0.04 * (fbm(c * 5.0 + 9.0) - 0.5)) / (0.022 + 0.02 * core), 2.0));
-	float fil = smoothstep(0.52, 0.62, fbm(c * 22.0 + 4.0)) * smoothstep(0.45, 0.6, fbm(c * 6.0 + 2.0));
-	dust = (1.0 - 0.85 * rift * smoothstep(0.35, 0.6, fbm(c * 14.0 + 4.0))) * (1.0 - 0.7 * fil * band);
-	vec3 glowCol = mix(vec3(0.72, 0.80, 1.0), vec3(1.0, 0.90, 0.78), core * core);
-	vec3 glow = glowCol * dens * dust * 0.03 * (0.6 + 0.8 * fbm(c * 70.0));
-	vec3 crowd = starLayer(c, px, 420.0, 7919, 0.0025, 0.12, dens * dust * 1.6);
-	return glow + crowd;
+	float w = 0.13 + 0.13 * core;
+	if (abs(b) > 2.6 * w) return vec3(0.0);
+	vec3 bend = vec3(vnoise(c * 4.0), vnoise(c * 4.0 + 17.0), vnoise(c * 4.0 + 41.0)) - 0.5;
+	vec3 p = c + 0.16 * bend;
+	b += 0.05 * bend.x;
+	float wide = exp(-b * b / (w * w)), thin = exp(-b * b / (0.16 * w * w));
+	float clouds = smoothstep(0.20, 0.80, fbm(p * 7.0));
+	/* dust: a rift along the middle and finer wisps off it, never quite black */
+	float f1 = fbm(p * 8.0 + 5.0), f2 = fbm(p * 26.0 + 23.0), f3 = fbm(p * 60.0 + 7.0);
+	float lane = (b - 0.012 + 0.13 * (f1 - 0.5) + 0.05 * (f2 - 0.5)) / (0.016 + 0.018 * core);
+	float tau = 1.5 * exp(-lane * lane) * smoothstep(0.25, 0.60, f2 + 0.08)
+	          + 1.3 * exp(-b * b / (0.4 * w * w)) * smoothstep(0.48, 0.70, 0.6 * f2 + 0.4 * f1) * smoothstep(0.30, 0.60, f3);
+	vec3 through = exp(-tau * vec3(0.85, 1.0, 1.15));
+	dust = through.g;
+	vec3 far = mix(vec3(0.55, 0.70, 1.0), vec3(1.0, 0.88, 0.76), smoothstep(0.25, 0.95, core));
+	float light = (0.012 + 0.030 * core) * wide * (0.6 + 0.6 * clouds) + (0.010 + 0.035 * core) * thin * (0.6 + 0.6 * clouds);
+	vec3 glow = far * light * through * (0.6 + 0.8 * f3);
+	/* here and there a cloud of glowing hydrogen */
+	glow += vec3(1.0, 0.30, 0.42) * 0.02 * thin * smoothstep(0.66, 0.80, fbm(c * 13.0 + 61.0)) * dust;
+	dust = mix(1.0, dust, 0.4);
+	return GALAXY * glow + starLayer(c, px, 340.0, 7919, 0.0040, 0.4, 0.35 * wide * (0.35 + 0.65 * clouds), dust);
 }
 
 void main() {
@@ -303,12 +315,15 @@ void main() {
 	/* at night the moon, opposite the sun, and stars */
 	float m = max(-dot(d, uSun), 0.0);
 	col += uNight * (vec3(0.30, 0.34, 0.45) * pow(m, 60.0) * 0.06 + vec3(0.75, 0.80, 0.95) * smoothstep(0.99955, 0.9998, m));
+	/* the air's own faint glow, blue above and paler towards the horizon where
+	   there is more of it; on below that, or it ended there in a line */
+	col += uNight * (vec3(0.0016, 0.0030, 0.0075) + vec3(0.0035, 0.0060, 0.0095) * exp(-6.0 * abs(d.y))) * smoothstep(-0.7, 0.0, d.y);
 	if (${STARS > 0} && uNight > 0.0 && d.y > -0.02) {
 		vec3 c = uStarRot * d;
-		float px = length(fwidth(d));
+		float px = max(length(dFdx(d)), length(dFdy(d)));
 		float dust;
 		vec3 night = milkyWay(c, px, dust);
-		night += starLayer(c, px, STAR_N, 13, 0.0012, 1.6, dust);
+		night += starLayer(c, px, STAR_N, 13, 0.0045, 9.0, 1.0, 0.3 + 0.7 * dust);
 		/* low down the light crosses more air: dimmer and redder (k per airmass, b > g > r) */
 		float X = 1.0 / (max(d.y, 0.0) + 0.025);
 		night *= exp(-vec3(0.10, 0.15, 0.27) * (X - 1.0)) * smoothstep(-0.02, 0.01, d.y);

@@ -104,19 +104,20 @@ export function setupFrame(app) {
         waveU.uTime.value = (app.shot ? app.shot.time : performance.now()) / 1000;
         rippleU.uPixK.value = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / renderer.domElement.height / (app.shot ? app.shot.k : 1);
         sky.material.uniforms.uTime.value = waveU.uTime.value;
+        sky.material.uniforms.uShotK.value = app.shot ? app.shot.k : 1;
         updateWaves(waveU.uTime.value);
         if (app.map) app.updateTiles();
+        const animated = app.updateAnim();
         if (!app.shot) renderShadow(); /* its fit follows the frustum: a photo's tiles keep the whole view's */
         faceCullAll(null);
         if (app.fx) fitTilt();
-        if (app.shot) { tiltH.uniforms.uMax.value *= app.shot.k; tiltV.uniforms.uMax.value *= app.shot.k; }
         for (const m of waterMats) m.blendDstAlpha = app.fx ? THREE.ZeroFactor : THREE.OneFactor;
         linBlend.value = app.fx ? 1 : 0;
         rayU.uRayHere.value = app.fx ? 0 : 1;
         if (app.fx) composer.render(); else renderer.render(scene, camera);
-        /* plants or rippling water in view: the wind keeps them moving; or the eye's shade still
+        /* plants, rippling water or fire in view: the wind keeps them moving; or the eye's shade still
            easing (see renderEyeShade), which needs no more frames than they do */
-        if (((app.map ? app.map.moving : WAVE > 0 || RIPPLE > 0) || performance.now() < app.eyeSettle) && !waveTimer && !document.hidden && app.visible)
+        if ((animated || (app.map ? app.map.moving : WAVE > 0 || RIPPLE > 0) || performance.now() < app.eyeSettle) && !waveTimer && !document.hidden && app.visible)
             waveTimer = setTimeout(() => { waveTimer = 0; requestDraw(); }, 1000 / WAVE_FPS);
     }
     app.on(document, "visibilitychange", () => { if (!document.hidden) requestDraw(); });

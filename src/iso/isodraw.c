@@ -32,6 +32,7 @@
 /* as the viewer's */
 #define BLOCK_DAY_V 0.5f
 #define NIGHT_BLOCK 0.85f
+#define POOL 1.2f
 #define SUN_TILT 0.2475f
 #define SUN_REF 0.666f
 #define SUN_EASE 2.5f
@@ -503,8 +504,16 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             b /= 1 + b / BOUNCE_CAP;
             for (int c = 0; c < 3; c++) vc[c] += C[16 + c] * (b / BNC_Q) * S->gain[c];
         }
-        float win = sun_windows(C + 8, S->T);
-        for (int c = 0; c < 3; c++) sa[c] = C[4 + c] / 255.0f * win * S->gain[c];
+        float win = sun_windows(C + 8, S->T), day = 0, lamp = 0;
+        for (int c = 0; c < 3; c++) {
+            sa[c] = C[4 + c] / 255.0f * win * S->gain[c];
+            float blk = C[12 + c] / 255.0f;
+            day = fmaxf(day, fmaxf(C[c] / 255.0f - BLOCK_DAY_V * blk, 0) * S->sky[c] + sa[c]);
+            lamp = fmaxf(lamp, blk);
+        }
+        /* more of a near fire's light where there is little daylight (the viewer's POOL) */
+        float pool = (POOL - S->blk) * smoothstepf(0.18f, 0.5f, lamp) * (1 - smoothstepf(0.12f, 0.42f, day));
+        for (int c = 0; c < 3; c++) vc[c] += C[12 + c] / 255.0f * pool;
         float sl[3];
         if (plant || leaf) {
             float mx = fmaxf(sa[0], fmaxf(sa[1], sa[2])), lt[3];

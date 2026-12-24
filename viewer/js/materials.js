@@ -258,6 +258,28 @@ float sunWindows(vec4 sunwin) {
      * of a block, as much as it moves across a pixel there, and the normal
      * from it wobbled pixel to pixel - a fine grain over sunlit faces. */
     const FACE_GLSL = `vec3 faceCross() { return cross(dFdx(vEye), dFdy(vEye)); }`;
+    /* The light of open flames wavers: the nearest FLAMES of them (set by
+     * anim.js, from the eye, w how much brighter or dimmer each is now), on
+     * the share of a face's light that is lamplight. */
+    const FLAMES = 8;
+    const flameU = { uFlame: { value: Array.from({ length: FLAMES }, () => new THREE.Vector4()) }, uFlames: { value: 0 } };
+    const FLICKER_GLSL = `uniform vec4 uFlame[${FLAMES}];
+uniform int uFlames;
+varying float vLamp;
+float flicker() {
+	if (uFlames == 0 || vLamp < 0.02) return 1.0;
+	float k = 0.0, sum = 0.0;
+	for (int i = 0; i < ${FLAMES}; i++) {
+		if (i >= uFlames) break;
+		vec3 d = uFlame[i].xyz - vEye;
+		float w = max(1.0 - dot(d, d) / 100.0, 0.0);
+		k += w * w * uFlame[i].w;
+		sum += w * w;
+	}
+	/* each goes its own way: many together waver about as much as one, where
+	   their plain sum had a whole torch-lit yard flashing */
+	return 1.0 + k / sqrt(max(sum, 1.0)) * vLamp;
+}`;
     const SUN_VERT = `attribute vec4 sun, sunwin, blk;
 attribute float bb;
 uniform float uSunT;
@@ -266,11 +288,22 @@ uniform float uBlkGain;
 ${WAVE > 0 ? WAVE_GLSL : "vec3 sway() { return vec3(0.0); }"}
 centroid varying vec3 vSunAdd;
 varying vec3 vWPos, vEye;
-varying float vPlant, vLeaf;
+varying float vPlant, vLeaf, vLamp;
 ${SUN_WIN_GLSL}`;
+    /* Daylight drowns lamps out (uBlkGain), but only where there is some: in
+     * a dim hall at noon, or at night, the walls within a few blocks of a
+     * fire get its light at POOL, day or night. Without, the wall behind a
+     * campfire looked as it did with no fire. */
+    const POOL = 1.2;
     const SUN_VERT_MAIN = `{
-	vColor.rgb = max(vColor.rgb - ${BLOCK_DAY.toFixed(2)} * blk.rgb, 0.0) * uSkyCol + blk.rgb * uBlkGain;${BOUNCE_GLSL}
+	vec3 sky = max(vColor.rgb - ${BLOCK_DAY.toFixed(2)} * blk.rgb, 0.0) * uSkyCol;
 	vSunAdd = sun.rgb * sunWindows(sunwin) * uSunGain;
+	vec3 day = sky + vSunAdd;
+	float pool = smoothstep(0.18, 0.5, max(blk.r, max(blk.g, blk.b))) * (1.0 - smoothstep(0.12, 0.42, max(day.r, max(day.g, day.b))));
+	vec3 lamp = blk.rgb * mix(uBlkGain, ${POOL.toFixed(2)}, pool);
+	vColor.rgb = sky + lamp;${BOUNCE_GLSL}
+	vec3 all = vColor.rgb + vSunAdd;
+	vLamp = max(lamp.r, max(lamp.g, lamp.b)) / max(max(all.r, max(all.g, all.b)), 1e-3);
 	vPlant = 1.0 - sun.a;
 	vLeaf = step(abs(sun.a - ${LEAF_A.toFixed(4)}), 0.02);
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
@@ -318,8 +351,24 @@ vec3 sunLight() {
      * effects (a half-float target) that sample made the whole pixel white,
      * then bloomed: a short bright line or dot flashing as the view moved, most
      * of all far off at night, where block light differs most between corners.
-     * centroid keeps the light inside the triangle. */
+     * centroid keeps the light inside the triangle.
+     * The texture is read there too, or such a pixel takes the texel past the
+     * face's own part of it: a row of bright dots of ember along a campfire's
+     * logs. The mip level stays by the plain uv, whose steps are even. */
+    /* the textures' mip levels by steps this many times a pixel: less than one
+     * while a photo averages several samples a pixel (see shoot) */
+    const gradK = { value: 1 };
+    function useGradK(sh) {
+        if (sh.uniforms.uGradK) return;
+        sh.uniforms.uGradK = gradK;
+        sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nuniform float uGradK;");
+    }
     function centroidColor(sh) {
+        useGradK(sh);
+        sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\ncentroid varying vec2 vMapIn;")
+            .replace("#include <uv_vertex>", "#include <uv_vertex>\n#ifdef USE_MAP\n\tvMapIn = vMapUv;\n#endif");
+        sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\ncentroid varying vec2 vMapIn;")
+            .replace("#include <map_fragment>", "#ifdef USE_MAP\n\tdiffuseColor *= textureGrad(map, vMapIn, uGradK * dFdx(vMapUv), uGradK * dFdy(vMapUv));\n#endif");
         for (const k of ["vertexShader", "fragmentShader"])
             sh[k] = sh[k].replace(k === "vertexShader" ? "#include <color_pars_vertex>" : "#include <color_pars_fragment>",
                                   "#ifdef USE_COLOR\ncentroid varying vec3 vColor;\n#endif");
@@ -359,11 +408,15 @@ float caustic() {
 	return mix(1.0, clamp(1.0 / max(1.0 + d * 0.6 * r.z, 0.2), 0.0, 4.0), exp(-wd * 0.04) * win);
 }` : "float caustic() { return 1.0; }\nvec3 gShift = vec3(0.0);";
     function patchLight(mat, shadowed, sunlit) {
+        /* how much light falls here, for the exposure (GradeShader), in the
+         * target's alpha past 1; where it blends, alpha is for that */
+        const LIGHT_OUT = "#include <opaque_fragment>" + (mat.transparent ? "" :
+            "\n\tif (gl_FragColor.a >= 1.0) gl_FragColor.a = 1.0 + min(max(lit.r, max(lit.g, lit.b)), 60.0);");
         mat.onBeforeCompile = sh => {
             centroidColor(sh);
             patchFog(sh);
             Object.assign(sh.uniforms, rayU);
-            if (sunlit) Object.assign(sh.uniforms, sunU, waveU, { uSun: { value: SUN_DIR } });
+            if (sunlit) Object.assign(sh.uniforms, sunU, waveU, flameU, { uSun: { value: SUN_DIR } });
             if (!shadowed) {
                 if (sunlit) sh.vertexShader = sh.vertexShader
                     .replace("#include <common>", "#include <common>\n" + SUN_VERT)
@@ -373,7 +426,8 @@ float caustic() {
                     "#include <common>\n" + (sunlit ? SUN_FRAG : "vec3 sunLight() { return vec3(0.0); }") + "\n" + LIFT_GLSL)
                     .replace("#include <color_fragment>",
                     "vec3 tex = diffuseColor.rgb;\n\tvec3 dark = pow(vColor.rgb * 2.0, vec3(2.2));\n\t" +
-                    "diffuseColor.rgb *= shadeLift(pow((vColor.rgb + sunLight()) * 2.0, vec3(2.2)), dark);\n\t" + GLOW_ADD);
+                    "vec3 lit = shadeLift(pow((vColor.rgb + sunLight()) * 2.0, vec3(2.2)), dark);\n\tdiffuseColor.rgb *= lit;\n\t" + GLOW_ADD)
+                    .replace("#include <opaque_fragment>", LIGHT_OUT);
                 sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\n" + GLOW_VERT)
                     .replace("#include <project_vertex>", "#include <project_vertex>\n\t" + GLOW_SET);
                 sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nvarying float vGlow;\n" + GLOW_GLSL);
@@ -391,6 +445,7 @@ float caustic() {
 ${SUN_FRAG}
 varying float vGlow;
 ${GLOW_GLSL}
+${FLICKER_GLSL}
 uniform sampler2D tShadow, tPlant, tShadow2, tPlant2, tThin, tThin2;
 uniform mat4 uShadowMat, uShadowMat2;
 uniform float uShadowTexel, uShadowMix;
@@ -550,9 +605,16 @@ float nearShadow() {
 	float shK = 0.0;
 	if (lit != dark && vLeaf < 0.5) { shK = nearShadow(); lit = mix(lit, dark, shK); }
 	lit = shadeLift(lit, dark);
+	/* of a flame's two crossed planes the one seen edge on is a dark line
+	   down the other: left out (across the ground, so from above both stay) */
+	if (vGlowL > 0.0 && vGlowM < 0.06 && vGlowArea < 0.1) {
+		vec2 fn = faceCross().xz, fv = vEye.xz;
+		if (dot(fn, fn) > 0.0 && abs(dot(normalize(fn), normalize(fv))) < 0.25) discard;
+	}
 	vec3 tex = diffuseColor.rgb;
-	diffuseColor.rgb *= lit;
-	${GLOW_ADD}`);
+	diffuseColor.rgb *= lit * flicker();
+	${GLOW_ADD}`)
+                .replace("#include <opaque_fragment>", LIGHT_OUT);
         };
     }
 
@@ -577,6 +639,7 @@ float plantFade(vec3 p) { return 1.0 - smoothstep(${PLANT_FADE[0].toFixed(1)}, $
         const prev = mat.onBeforeCompile;
         mat.onBeforeCompile = (sh, r) => {
             if (prev) prev(sh, r);
+            useGradK(sh);
             if (plants) {
                 sh.uniforms.uEye = { value: camera.position };
                 sh.uniforms.uZoomK = zoomK;
@@ -589,7 +652,10 @@ float plantFade(vec3 p) { return 1.0 - smoothstep(${PLANT_FADE[0].toFixed(1)}, $
                 sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nvarying float vCutFade;");
             }
             sh.fragmentShader = sh.fragmentShader.replace("#include <alphatest_fragment>", `{
-	vec2 tx = vMapUv * vec2(textureSize(map, 0)), dx = dFdx(tx), dy = dFdy(tx);
+	vec2 tx = vMapUv * vec2(textureSize(map, 0)), dx = uGradK * dFdx(tx), dy = uGradK * dFdy(tx);
+	/* the corner of a flame's texel came out as a dot of the colour its clear
+	   texels keep for the mip levels, glowing: up close they are just clear */
+	if (vGlowL > 0.0 && diffuseColor.a < alphaTest && max(dot(dx, dx), dot(dy, dy)) < 1.0) discard;
 	float a = diffuseColor.a * (1.0 + max(0.0, 0.5 * log2(max(dot(dx, dx), dot(dy, dy)))) * ${CUT_MIP_SCALE});
 	diffuseColor.a = clamp((a - alphaTest) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0)${plants ? " * vCutFade" : ""};
 	if (diffuseColor.a <= 0.0) discard;
@@ -686,8 +752,15 @@ void main() {
     /* For a large photo's tiles the reflections march through the whole view
      * as drawn once at screen size (shotGrab), not the tile: what a tile's
      * water reflects is mostly above it, out of the tile. */
+    /* A lamp's light is far beyond what the picture holds of it, so its mirror
+     * image, a few percent of that, was next to nothing: at night what is
+     * bright in the mirror is LAMP_GAIN times brighter, and drawn out up and
+     * down as the small waves (too small to be drawn) do. It is the mirror's
+     * own image of the lamp, where it lies and bent as the rest of it;
+     * streaks worked out apart from it looked stuck on. ?lamps= scales it. */
+    const LAMP_GAIN = 3.5 * (q.has("lamps") ? Number(q.get("lamps")) : 1);
     const WATER_SCENE_GLSL = `uniform sampler2D tScene, tSceneDepth, tFull, tFullZ;
-uniform float uSceneOn, uFullOn;
+uniform float uSceneOn, uFullOn, uNight;
 uniform mat4 uProj, uProjFull;
 float sceneZ(vec2 uv) { /* view-space z of what the first part drew there */
 	float d = textureLod(tSceneDepth, uv, 0.0).r;
@@ -696,6 +769,8 @@ float sceneZ(vec2 uv) { /* view-space z of what the first part drew there */
 vec3 toScreen(vec3 v) { vec4 c = uProj * vec4(v, 1.0); return vec3(c.xy / c.w * 0.5 + 0.5, c.w); }
 vec3 marchScreen(vec3 v) { vec4 c = (uFullOn > 0.5 ? uProjFull : uProj) * vec4(v, 1.0); return vec3(c.xy / c.w * 0.5 + 0.5, c.w); }
 float marchZ(vec2 uv) { return uFullOn > 0.5 ? textureLod(tFullZ, uv, 0.0).r : sceneZ(uv); }
+vec3 mirrorAt(vec2 uv) { return uFullOn > 0.5 ? textureLod(tFull, uv, 0.0).rgb : textureLod(tScene, uv, 0.0).rgb; }
+vec3 lampAt(vec2 uv) { vec3 c = mirrorAt(uv); return c * smoothstep(0.7, 1.6, max(c.r, max(c.g, c.b))); }
 /* the reflected ray from view-space P along R: its colour, and how much to
    trust it (fading at the screen's edges); steps growing with distance. The
    ray is the calm surface's, the colour read as far along Rs, the rippled
@@ -718,7 +793,14 @@ vec4 reflectScene(vec3 P, vec3 R, vec3 Rs) {
 			}
 			s = marchScreen(P + Rs * b);
 			vec2 e = min(s.xy, 1.0 - s.xy);
-			vec3 col = uFullOn > 0.5 ? textureLod(tFull, s.xy, 0.0).rgb : textureLod(tScene, s.xy, 0.0).rgb;
+			vec3 col = mirrorAt(s.xy);
+			if (uNight > 0.0 && ${LAMP_GAIN.toFixed(3)} > 0.0) {
+				/* 0.7 blocks up and down where the lamp is */
+				float dy = 0.7 * (uFullOn > 0.5 ? uProjFull : uProj)[1][1] * 0.5 / s.z / 4.0;
+				vec3 l = lampAt(s.xy);
+				for (int j = 1; j <= 4; j++) l += (lampAt(s.xy + vec2(0.0, dy * float(j))) + lampAt(s.xy - vec2(0.0, dy * float(j)))) * (1.0 - float(j) * 0.2);
+				col += l * (0.2 * uNight * ${LAMP_GAIN.toFixed(3)});
+			}
 			return vec4(col, smoothstep(0.0, 0.08, min(e.x, e.y)));
 		}
 		dt *= 1.15;
@@ -736,6 +818,7 @@ vec4 reflectScene(vec3 P, vec3 R, vec3 Rs) {
             centroidColor(sh);
             patchFog(sh);
             Object.assign(sh.uniforms, rayU, waterU);
+            sh.uniforms.uNight = skyU.uNight;
             sh.uniforms.uZenith = skyU.uReflHigh;
             sh.uniforms.uHorizon = skyU.uReflLow;
             sh.uniforms.uSkyCol = sunU.uSkyCol;
@@ -921,6 +1004,6 @@ void main() {
         fragmentShader: "void main() { gl_FragColor = vec4(0.0); }",
     });
 
-    Object.assign(app, { PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,
-                       patchLight, patchWater, rippleU, waterMats, waterU, waveU });
+    Object.assign(app, { gradK, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,
+                       patchLight, patchWater, rippleU, waterMats, waterU, waveU, flameU, FLAMES });
 }

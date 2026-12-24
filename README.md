@@ -164,7 +164,8 @@ site, see [docs/embedding.md](docs/embedding.md).
   water level) off and on; the browser remembers it.
 - **C** or CAM opens the camera panel: focal length, exposure, white
   balance and aperture.
-- **P** saves a photo, up to 4× the screen size. **H** hides the controls.
+- **P** saves a photo, up to 4× the screen size, 16 samples a pixel and without
+  the tilt blur the screen shows from above. **H** hides the controls.
   **?** or the ? button lists all of this.
 - The corner button puts the viewer full screen (where a browser cannot,
   as on an iPhone, it fills the window); Esc leaves.
@@ -181,8 +182,10 @@ place. Embedded, the same names are `createViewer`'s options.
 | `sun=<deg>` | Sun angle: 0 sunrise (east), 180 sunset, 180–360 night |
 | `fly=1`, `walk=1`, `fov=<deg>` | Fly mode, walking (with `fly=1`), field of view |
 | `fx=0` | Start with the effects off |
-| `ev=`, `wb=`, `fstop=`, `mini=1` | Exposure, white balance, aperture, miniature blur |
+| `ev=`, `wb=`, `fstop=`, `mini=1` | Exposure (raised, it lifts the dark and spares what is well lit), white balance, aperture, miniature blur |
 | `wave=`, `ripple=` | Plant sway and water ripple strength (0 = still) |
+| `anim=0` | No animation: textures and firelight stand still, no flames or smoke |
+| `lamps=` | How bright lamps are in the water's mirror at night (1, 0 = no brighter than the rest) |
 | `rays=`, `mist=`, `stars=`, `bloom=`, `sat=` | Light shafts, ground mist, stars, bloom and saturation strength |
 | `glow=` | How bright light-giving blocks are (5) |
 | `shadow=0` | No live shadow map, only the baked shadows |
@@ -255,7 +258,8 @@ models from the jar and bakes light at every quad corner:
 
 - **Sun:** where along its arc the sun is visible.
 - **Sky:** how much of the sky the corner sees.
-- **Block light:** rays to the light sources, so torches cast shadows.
+- **Block light:** rays to the light sources, so torches cast shadows. A faint
+  tail reaches further than the game's light (up to 30 blocks).
 - **Bounce:** sunlight reflected off the lit faces around the corner.
 
 The viewer then lights each corner for wherever the sun is. A live shadow

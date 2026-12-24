@@ -91,6 +91,7 @@ typedef struct {
     uint8_t emit;   /* block light given off, 0..15 */
     float ecol[3];  /* its colour, as BLOCK_COL is: from its bright texels (see light_colour) */
     uint8_t glow;   /* COLOR_0's alpha: emit, + 16 x its bright share (0..3), + 64 x its brightness (0..3, see light_colour) */
+    uint8_t flame;  /* gives its light from open flames (tex_flame): they light the block itself too */
     uint8_t be_tex; /* its block entity may give it its own texture (banner, player head, decorated pot) */
     uint8_t filters; /* see-through, blended (stained glass, ice): colours light through it by filt */
     /* the hue of light through a filter, deepened (the viewer's GLASS_SAT
@@ -119,6 +120,7 @@ uint32_t fnv(const char *s, size_t n);
 extern blockmodel_registry_t *reg;
 extern const canvas_t *tex_water, *tex_lava, *tex_white;
 extern zip_archive_t jarzip;
+json_value_t *jar_json(const char *path, json_pool_t *pool, uint8_t **buf);
 uint32_t intern_state(const nbt_pool_t *pool, const nbt_tag_t *palette, uint32_t pi);
 /* the same for a block state as NBT ({Name, Properties}), as a block
  * entity holds one */
@@ -132,6 +134,7 @@ typedef struct {
     uint8_t has_zero, has_partial;
     float mean[3]; /* linear, over the texels that are not clear */
     float cover;   /* the share of texels that are not clear */
+    uint8_t flame; /* fire's own texture (fire_0, campfire_fire...): glows to its dark red edge */
 } texslot_t;
 
 extern texslot_t *slots;
@@ -141,6 +144,7 @@ extern uint32_t slot_hcap;
 extern uint32_t atlas_w, atlas_h;
 uint32_t tex_slot(const canvas_t *t);
 int tex_opaque(const canvas_t *t);
+int tex_flame(const canvas_t *t);
 void tex_filt(const canvas_t *t, float u0, float v0, float u1, float v1, float out[3]);
 void tex_glow(const canvas_t *t, float u0, float v0, float u1, float v1, double thr, double *mx, double sum[3], double *w,
               double *nb, double *na);
@@ -491,6 +495,11 @@ int write_tiles(const char *path, bytes_t *l2, bytes_t gzs[NTILES][3], uint64_t 
 
 #define SOLID_FILE "solid.bin"
 int pack_solid(bytes_t *file, int nthreads);
+
+/* ---- tiles/anim.c ---- */
+
+#define ANIM_FILE "anim.bin"
+int pack_anim(bytes_t *file);
 
 /* ---- world/window.c ---- */
 

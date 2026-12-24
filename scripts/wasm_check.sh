@@ -1,7 +1,7 @@
 #!/bin/sh
 # Bakes one region with the native build and the browser's (make wasm, run
 # under Node), and checks they bake the same: the texture atlas's pixels,
-# every tile part decompressed, and the collision file. The compressed
+# every tile part decompressed, the collision file and the animations. The compressed
 # bytes may differ (each links its own zlib), nothing else may.
 #
 #   scripts/wasm_check.sh <client.jar> <world or region dir> <rx> <rz> [threads]
@@ -57,6 +57,8 @@ a, b = parts(n + "/tiles.bin"), parts(w + "/tiles.bin")
 diff = [k for k in range(max(len(a), len(b))) if k >= len(a) or k >= len(b) or a[k] != b[k]]
 if diff: print(f"tiles: {len(diff)} of {len(a)} parts differ"); bad = 1
 if open(n + "/solid.bin", "rb").read() != open(w + "/solid.bin", "rb").read(): print("solid.bin differs"); bad = 1
-print("different" if bad else f"same: atlas, {len(a)} tile parts, solid.bin")
+def anim(path): d = open(path, "rb").read(); return d[:8] + zlib.decompress(d[8:])
+if anim(n + "/anim.bin") != anim(w + "/anim.bin"): print("anim.bin differs"); bad = 1
+print("different" if bad else f"same: atlas, {len(a)} tile parts, solid.bin, anim.bin")
 sys.exit(bad)
 EOF

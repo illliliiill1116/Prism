@@ -69,6 +69,10 @@ blockmodel_result_t blockmodel_resolve(blockmodel_registry_t *reg, const char *b
  * NULL if the jar doesn't have it. Valid until blockmodel_close. */
 const canvas_t *blockmodel_texture(blockmodel_registry_t *reg, const char *ref, size_t ref_len);
 
+/* The jar path a texture was read from ("assets/minecraft/textures/..."),
+ * not NUL-terminated; NULL for one made up or not the registry's. */
+const char *blockmodel_texture_path(blockmodel_registry_t *reg, const canvas_t *tex, size_t *len);
+
 /*
  * blockmodel_resolve_shape() - a block state's real geometry: "variants"
  * property matching, "multipart" "when" evaluation (AND within a clause,

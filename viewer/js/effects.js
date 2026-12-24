@@ -60,13 +60,20 @@ void main() {
      * colours (roofs, flowers) are eased back while muted ones (grass, stone)
      * get a touch more, then a soft S-curve, split toning and a vignette.
      * Water is left as it is: its material writes alpha 0 into the target.
-     * First the camera's exposure and white balance, a gain on linear light. */
+     * First the camera's white balance, a gain on linear light, and exposure.
+     * Raised (a night scene), it lifts the dark by all of it and the bright by
+     * less, down to nothing for what is white already: as a plain gain it
+     * burnt out everything round a lamp long before the rest could be seen.
+     * What counts is the light that falls there (alpha past 1, see patchLight)
+     * and not how bright the pixel is: that lifted a texture's dark texels
+     * more than its bright ones, and a lit wall went flat. What is brighter
+     * than its light explains (haze, a flame, the sky) goes by itself. */
     const GradeShader = {
-        uniforms: { tDiffuse: { value: null }, uAspect: { value: 1 }, uSat: { value: 1 }, uGain: { value: new THREE.Vector3(1, 1, 1) },
+        uniforms: { tDiffuse: { value: null }, uAspect: { value: 1 }, uSat: { value: 1 }, uGain: { value: new THREE.Vector3(1, 1, 1) }, uExp: { value: 1 },
                     uFrame: shotFrame },
         vertexShader: FULLSCREEN_VS,
         fragmentShader: `uniform sampler2D tDiffuse;
-uniform float uAspect, uSat;
+uniform float uAspect, uSat, uExp;
 uniform vec3 uGain;
 uniform vec4 uFrame;
 varying vec2 vUv;
@@ -74,6 +81,8 @@ void main() {
 	vec4 t = texture2D(tDiffuse, vUv);
 	if (any(isnan(t))) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
 	vec3 lin = clamp(t.rgb * uGain, 0.0, 64.0);
+	float lit = 0.5 * max(t.a - 1.0, 0.0), own = max(lin.r, max(lin.g, lin.b));
+	lin *= uExp / (1.0 + max(uExp - 1.0, 0.0) * min(max(lit, own - lit), 1.0));
 	vec3 c0 = pow(lin, vec3(1.0 / 2.2));
 	vec3 c = min(c0, 1.0), over = c0 - c;
 	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -97,7 +106,8 @@ void main() {
      * glass) over it without clearing. Each render resolves the multisampled
      * target into its texture and depth texture, which the second part reads
      * while it draws into the multisampled buffers - no feedback loop. */
-    const LAYER_OVER = 1, LAYER_FILTER = 2; /* the glass's filter (glassFilter), drawn with the first */
+    const LAYER_OVER = 1, LAYER_FILTER = 2; /* the glass's filter (glassFilter) and smoke, drawn with the first */
+    const LAYER_FLAME = 3; /* with the scene, but out of the shadow maps */
     const dofDepth = { value: null };
     /* the first part of a screen-sized frame, kept for a photo's tiles: its
      * colour, and its depth as view-space z (see WATER_SCENE_GLSL) */
@@ -132,6 +142,7 @@ void main() { float d = texture2D(t, vUv).r; gl_FragColor = vec4(uProj[3][2] / (
         render(renderer, writeBuffer, readBuffer) {
             renderer.setRenderTarget(readBuffer);
             camera.layers.set(0);
+            camera.layers.enable(LAYER_FLAME);
             renderer.render(scene, camera);
             if (shotGrab.want) { shotGrab.take(renderer, readBuffer); renderer.setRenderTarget(readBuffer); }
             waterU.tScene.value = readBuffer.texture;
@@ -388,6 +399,18 @@ void main() {
 	gl_FragColor = vec4(c * (over / max(l, 1e-4)), 1.0);
 }`;
         bloom.highPassUniforms.smoothWidth.value = 0.1;
+        /* three's blurs stop at one standard deviation, where a Gaussian still
+         * has 0.6 of its height: across and then down, that cut a square out of
+         * the glow, plain to see round a lamp at night. These spread as wide
+         * (0.55 of its reach is what a cut one comes to) and end at nothing. */
+        bloom.separableBlurMaterials = bloom.separableBlurMaterials.map(old => {
+            const k = old.defines.KERNEL_RADIUS, n = Math.ceil(1.6 * k), g = i => Math.exp(-0.5 * (i / (0.55 * k)) ** 2);
+            const m = bloom.getSeperableBlurMaterial(n);
+            m.uniforms.gaussianCoefficients.value = Array.from({ length: n }, (_, i) => g(i) - g(n));
+            m.uniforms.invSize.value.copy(old.uniforms.invSize.value);
+            old.dispose();
+            return m;
+        });
     }
     composer.addPass(bloom);
     /* In a photo's tiles the bloom is the whole view's, kept from a screen-sized
@@ -465,7 +488,9 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
                 * THREE.MathUtils.smoothstep(pitch, 0.15, 0.45);
         const r = TILT_MAX * s;
         tiltH.uniforms.uMax.value = tiltV.uniforms.uMax.value = r;
-        tiltH.enabled = tiltV.enabled = r >= 0.25 && !dofPass.enabled;
+        /* not in a photo: its blur is as wide a share of the picture at any size,
+           and away from the middle more pixels showed nothing more */
+        tiltH.enabled = tiltV.enabled = r >= 0.25 && !dofPass.enabled && !app.shot;
     }
     function setFx(on) {
         app.fx = on;
@@ -474,6 +499,6 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
     }
     app.on(app.keys, "keydown", e => { if (e.code === "KeyF" && !e.ctrlKey && !e.metaKey && !e.altKey) setFx(!app.fx); });
 
-    Object.assign(app, { DOF_MAX, LAYER_FILTER, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, setFx, shaftPass, shotBloom,
+    Object.assign(app, { DOF_MAX, LAYER_FILTER, LAYER_FLAME, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, setFx, shaftPass, shotBloom,
                        shotFrame, shotGrab, sizeEffects, tiltH, tiltV });
 }

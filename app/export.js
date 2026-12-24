@@ -28,7 +28,8 @@ export async function exportSite({ map, viewer, files, title, start = {}, progre
     for (const r of mj.regions || []) {
         const d = `map/${r.dir}/`;
         want.push([d + "index.json", map + r.dir + "/index.json"], [d + "atlas.png", map + r.dir + "/atlas.png"],
-            [d + "tiles.bin", map + r.dir + "/tiles.bin"], [d + "solid.bin", map + r.dir + "/solid.bin", true]);
+            [d + "tiles.bin", map + r.dir + "/tiles.bin"], [d + "solid.bin", map + r.dir + "/solid.bin", true],
+            [d + "anim.bin", map + r.dir + "/anim.bin", true]);
     }
     const page = (await (await get(viewer + "site.html")).text())
         .replaceAll("@TITLE@", () => html(title))

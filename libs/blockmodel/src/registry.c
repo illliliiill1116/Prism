@@ -171,6 +171,16 @@ const canvas_t *blockmodel_texture(blockmodel_registry_t *reg, const char *ref, 
     return bm_load_texture_cached(reg, ref, ref_len);
 }
 
+const char *blockmodel_texture_path(blockmodel_registry_t *reg, const canvas_t *tex, size_t *len) {
+    uint32_t shard = prism_get_shard_id();
+    const char *key = NULL;
+    percpu_rwlock_rdlock(&reg->lock, shard);
+    for (uint32_t i = 0; i < reg->texture_count && !key; i++)
+        if (&reg->textures[i].image == tex) { key = reg->textures[i].key; *len = reg->textures[i].key_len; }
+    percpu_rwlock_rdunlock(&reg->lock, shard);
+    return key;
+}
+
 int bm_resolve_var_chain(const texture_var_t *vars, uint32_t var_count, char *inout, size_t inout_cap) {
     for (int hop = 0; hop < 8; hop++) {
         if (inout[0] != '#') return 0;

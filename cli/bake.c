@@ -202,7 +202,7 @@ int bake_region(const char *rdir, int c0x, int c0z, const char *out, int nthread
     lcache = NULL;
     free(fcache);
     fcache = NULL;
-    size_t l2_len = l2.n, solid_len = 0;
+    size_t l2_len = l2.n, solid_len = 0, anim_len = 0;
     snprintf(path, sizeof path, "%s/" TILES_FILE, out);
     if (write_tiles(path, &l2, gzs, tile_at)) { fprintf(stderr, "can't write %s\n", path); return 1; }
     {
@@ -210,6 +210,10 @@ int bake_region(const char *rdir, int c0x, int c0z, const char *out, int nthread
         snprintf(path, sizeof path, "%s/" SOLID_FILE, out);
         if (pack_solid(&sol, nthreads) || write_atomic(path, sol.p, sol.n)) { fprintf(stderr, "can't write %s\n", path); return 1; }
         solid_len = sol.n;
+        free(sol.p);
+        snprintf(path, sizeof path, "%s/" ANIM_FILE, out);
+        if (pack_anim(&sol) || write_atomic(path, sol.p, sol.n)) { fprintf(stderr, "can't write %s\n", path); return 1; }
+        anim_len = sol.n;
         free(sol.p);
     }
     snprintf(path, sizeof path, "%s/atlas.png", out);
@@ -234,8 +238,8 @@ int bake_region(const char *rdir, int c0x, int c0z, const char *out, int nthread
     clock_gettime(CLOCK_REALTIME, &ts);
     uint32_t ver = atlas_hash ^ fnv((const char *)&ts, sizeof ts);
     sappend(&idx, "{\"format\":%d,\"origin\":[%d,%d],\"atlas\":\"atlas.png?%08x\",\"ver\":\"%08x\",\"baked\":%lld,"
-            "\"sea\":[%d,%ld],\"solid\":%zu,\"tile\":%d,\"l2\":[0,%zu],\"tiles\":[", MAP_FORMAT, reg_x0 + MARGIN + REG / 2,
-            reg_z0 + MARGIN + REG / 2, atlas_hash, ver, (long long)baked, sea, sea_cols, solid_len, TILE_CHUNKS * 16, l2_len);
+            "\"sea\":[%d,%ld],\"solid\":%zu,\"anim\":%zu,\"tile\":%d,\"l2\":[0,%zu],\"tiles\":[", MAP_FORMAT, reg_x0 + MARGIN + REG / 2,
+            reg_z0 + MARGIN + REG / 2, atlas_hash, ver, (long long)baked, sea, sea_cols, solid_len, anim_len, TILE_CHUNKS * 16, l2_len);
     int first = 1;
     for (int t = 0; t < NTILES; t++) {
         if (!tile_quads[0][t] && !tile_quads[1][t] && !tile_quads[2][t]) continue;

@@ -46,7 +46,7 @@ zip_archive_t jarzip;
 
 /* the jar's JSON at path, parsed into pool (its strings point into *buf);
  * NULL if missing */
-static json_value_t *jar_json(const char *path, json_pool_t *pool, uint8_t **buf) {
+json_value_t *jar_json(const char *path, json_pool_t *pool, uint8_t **buf) {
     const zip_entry_t *e = zip_findz(&jarzip, path);
     size_t len = 0;
     json_value_t *root = NULL;
@@ -448,6 +448,22 @@ static uint32_t intern_named(const nbt_pool_t *pool, const char *name, uint16_t 
             uint8_t code;
             light_colour(s, s->ecol, &code);
             s->glow = (uint8_t)(s->emit | code << 4);
+            for (uint32_t i = 0; s->shape && i < s->shape->element_count; i++)
+                for (int f = 0; f < FACE_COUNT; f++) {
+                    const canvas_t *t = s->shape->elements[i].faces[f].texture;
+                    if (t && tex_flame(t)) s->flame = 1;
+                }
+            /* The brightest texels are a flame's yellow-white heart, and
+             * their light turned blue-grey stone olive. A fire's is BLOCK_COL,
+             * a torch's nearly (all of it went red further off); other warm lamps' (a lantern, glowstone) half way
+             * there, the less the whiter they are. Cold ones (soul fire, a sea
+             * lantern) and reds (redstone) keep their own. */
+            float *e = s->ecol;
+            if (e[0] > e[1] && e[2] < 0.85f * e[0] && e[2] < 0.85f * e[1]) {
+                int wick = name_has(bare, "torch") || name_has(bare, "candle");
+                float k = s->flame ? 1 : wick ? 0.75f : 0.5f * fminf((0.85f - e[2] / e[0]) / 0.3f, 1);
+                for (int c = 0; c < 3; c++) e[c] += (BLOCK_COL[c] - e[c]) * k;
+            }
         }
         s->coll = collision_of(s, bare, key);
     }

@@ -39,8 +39,9 @@ export function setupLens(app) {
     function applyCam() {
         /* white balance: light of WB_REF's colour comes out as light of the setting's */
         const k = kelvin(cam.wb), g = WB_REF.map((v, i) => v / Math.max(k[i], 1e-3));
-        const y = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2], e = Math.pow(2, cam.ev) / y;
+        const y = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2], e = 1 / y;
         grade.uniforms.uGain.value.set(g[0] * e, g[1] * e, g[2] * e);
+        grade.uniforms.uExp.value = Math.pow(2, cam.ev);
         const on = cam.stop < STOPS.length;
         dofPass.enabled = on;
         if (on) {

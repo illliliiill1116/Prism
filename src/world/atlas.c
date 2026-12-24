@@ -45,6 +45,12 @@ uint32_t tex_slot(const canvas_t *t) {
     }
     for (int k = 0; k < 3; k++) s->mean[k] = cnt ? (float)(sum[k] / cnt) : 0.5f;
     s->cover = (float)(cnt / ((double)s->w * s->h));
+    size_t len = 0;
+    const char *path = blockmodel_texture_path(reg, t, &len);
+    char name[128]; /* fire_0.png, soul_campfire_fire.png; not campfire_log_lit.png, nor firefly_bush's */
+    while (path && len && memchr(path, '/', len)) { path++; len--; }
+    snprintf(name, sizeof name, "%.*s", path ? (int)len : 0, path ? path : "");
+    s->flame = !strncmp(name, "fire_", 5) || !strncmp(name, "soul_fire_", 10) || strstr(name, "campfire_fire") != NULL;
     slot_hash[h] = ++nslots;
     return nslots - 1;
 }
@@ -103,6 +109,11 @@ int tex_opaque(const canvas_t *t) {
     uint32_t i = tex_slot(t);
     const texslot_t *s = &slots[i];
     return !s->has_zero && !s->has_partial;
+}
+
+int tex_flame(const canvas_t *t) {
+    uint32_t i = tex_slot(t);
+    return slots[i].flame;
 }
 
 /* Tallest first, equal heights in slot order: qsort's order of equal

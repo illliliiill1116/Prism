@@ -17,6 +17,8 @@ export function setupAir(app) {
      * forward mostly (Henyey-Greenstein), so shafts show looking towards the
      * sun and fade looking away. The air is thicker in the ground mist (see
      * MIST_Y). Out of the map's reach, or with no map, the air counts as lit.
+     * Looking away from the sun the air is not looked up in the map but taken
+     * to be as lit as the air round the eye (eyeOpen): in a cave, dark.
      * Only with the eye in shade (eyeShade): shafts are lit air against dark
      * air, seen from under trees or in a street's shadow; from out in the open
      * sun all that air is lit, which is just the haze the fog already draws -
@@ -67,10 +69,22 @@ float eyeShade() {
 	}
 	return smoothstep(0.1, 0.75, 1.0 - lit / 27.0);
 }
+/* 0..1, whether any sun gets to the air 4 to 16 blocks around the eye: 0 in
+   a cave, 1 from a third of it on (a wood, a street) */
+float eyeOpen() {
+	float lit = 0.0;
+	for (int i = 0; i < 48; i++) {
+		float y = 1.0 - (float(i) + 0.5) / 24.0, a = float(i) * 2.39996, r = 4.0 + 4.0 * float(i % 4);
+		vec3 sp = (uRayMat * vec4(uEye + r * vec3(cos(a) * sqrt(1.0 - y * y), y, sin(a) * sqrt(1.0 - y * y)), 1.0)).xyz * 0.5 + 0.5;
+		if (any(lessThan(sp.xy, vec2(0.0))) || any(greaterThan(sp.xy, vec2(1.0)))) { lit += 1.0; continue; }
+		lit += 1.0 - smoothstep(0.3, 1.3, (sp.z - texture2D(tRay, sp.xy).r) * uRayRange);
+	}
+	return smoothstep(0.06, 0.33, lit / 48.0);
+}
 /* and eased towards over EYE_TAU, as eyes adjust: the shafts and their
    haze fade in and out instead of flickering as the eye moves along the
    edge of a shade */
-void main() { gl_FragColor = vec4(mix(texture2D(tPrev, vec2(0.5)).r, eyeShade(), uK), 0.0, 0.0, 1.0); }`;
+void main() { gl_FragColor = vec4(mix(texture2D(tPrev, vec2(0.5)).rg, vec2(eyeShade(), eyeOpen()), uK), 0.0, 1.0); }`;
     const RAY_GLSL = `uniform sampler2D tRay, tRay2, tEye;
 uniform mat4 uRayMat, uRayMat2;
 uniform float uRayOn, uRayRange, uRayMix, uRayHere, uMistY, uMist;
@@ -102,8 +116,8 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
 	   to show: there it is all counted as lit, without the map */
 	float useMap = uRayOn * smoothstep(0.45, 0.7, phase);
 	if (uRayOn < 0.5) return vec3(0.0);
-	float shade = texture2D(tEye, vec2(0.5)).r;
-	if (shade <= 0.0) return vec3(0.0);
+	float shade = texture2D(tEye, vec2(0.5)).r, open = texture2D(tEye, vec2(0.5)).g;
+	if (shade <= 0.0 || (open <= 0.0 && useMap <= 0.0)) return vec3(0.0);
 	/* the four pixels of a 2x2 block start a quarter step apart, so with
 	   quadMean the block takes 4x the steps evenly spaced; the block's own
 	   offset is interleaved gradient noise over blocks */
@@ -114,12 +128,12 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
 		/* t = len x^2: the step's length is its share of the ray */
 		float x = (float(i) + j) / ${RAY_STEPS}.0, ds = len * 2.0 * x / ${RAY_STEPS}.0;
 		vec3 p = p0 + dir * (len * x * x);
-		float vis = 1.0;
+		float vis = open;
 		if (useMap > 0.0) {
 			/* while the sun moves, the maps a SUN_STEP either side, blended */
 			float v = rayVis(tRay, uRayMat, p);
 			if (uRayMix > 0.0) v = mix(v, rayVis(tRay2, uRayMat2, p), uRayMix);
-			vis = mix(1.0, v, useMap);
+			vis = mix(open, v, useMap);
 		}
 		float mist = exp(-clamp((p.y - uMistY) / ${MIST_H.toFixed(1)}, 0.0, 40.0)); /* as fog_fragment's */
 		float w = (1.0 + 5.0 * uMist * mist) * ds;
@@ -171,6 +185,7 @@ ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
 		float ya = min(cameraPosition.y, vFogWorld.y), yb = max(cameraPosition.y, vFogWorld.y), h = yb - ya;
 		float ea = exp(-clamp((ya - uMistY) * k, 0.0, 40.0)), eb = exp(-clamp((yb - uMistY) * k, 0.0, 40.0));
 		float mean = h * k < 1e-3 ? ea : (clamp(uMistY - ya, 0.0, h) + (ea - eb) / k) / h;
+		${RAYS > 0 ? "if (uRayOn > 0.5) mean *= texture2D(tEye, vec2(0.5)).g; /* none in a cave (eyeOpen) */" : ""}
 		float mist = 1.0 - exp(-0.0016 * uMist * length(rd) * mean);
 		float fogFactor = 1.0 - (1.0 - smoothstep(fogNear, fogFar, vFogDepth)) * (1.0 - mist);
 		float Y = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));

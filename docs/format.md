@@ -8,6 +8,7 @@ Per region, `r.<x>.<z>/` holds:
 | `atlas.png` | Texture atlas |
 | `tiles.bin` | Every tile of the region |
 | `solid.bin` | What a walker bumps into, per tile (about 4% of `tiles.bin`) |
+| `anim.bin` | The animated textures' frames, and where flames and smoke are |
 
 `tiles.bin` starts with all the coarse tiles in one pack. Then, per tile,
 come the quads only level 0 has, the quads levels 0 and 1 share, and the
@@ -23,6 +24,12 @@ byte per block per tile. The viewer reads only the tiles around the walker.
 It is optional: a region without it (`"solid"` missing from `index.json`)
 can still be viewed, just not walked. Written in `src/tiles/solid.c`, read
 in `viewer/js/walk.js`.
+
+`anim.bin` holds the frames of the animated block textures (`atlas.png`
+has the first), the flame and smoke sprites, and a point per torch, candle,
+fire and campfire. Optional too: without it (`"anim"` missing from
+`index.json`) nothing moves. Written in `src/tiles/anim.c`, read in
+`viewer/js/anim.js`.
 
 `map.json` and every `index.json` carry the format number (`"format"`).
 The viewer refuses a map in a format it does not read and asks for a

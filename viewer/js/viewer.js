@@ -32,6 +32,7 @@ import { setupShadows } from "./shadows.js";
 import { setupMaterials } from "./materials.js";
 import { setupEffects } from "./effects.js";
 import { setupFrame } from "./frame.js";
+import { setupAnim } from "./anim.js";
 import { setupMap } from "./map.js";
 import { setupGlb } from "./glb.js";
 import { setupControls } from "./controls.js";
@@ -177,6 +178,7 @@ export function createViewer(container, options = {}) {
     setupMaterials(app);
     setupEffects(app);
     setupFrame(app);
+    setupAnim(app);
     setupMap(app);
     setupGlb(app);
     setupControls(app);
