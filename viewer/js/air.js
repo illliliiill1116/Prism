@@ -39,8 +39,11 @@ export function setupAir(app) {
     const RAY_STEPS = 16, RAY_FAR = 64, RAY_DENS = 0.00072;
     /* The haze far off is the sky's light scattered on the way, so it takes the
      * horizon's colour the way it is seen: gold towards a low sun, blue away
-     * from it. Straight down, where there is no way, the mean of all round. */
-    const HAZE_AZ = [0, 20, 50, 100, 180];
+     * from it. Straight down, where there is no way, the mean of all round.
+     * What stands above the horizon (a far mountain's top) takes the sky's
+     * colour at its own height, in rows at HAZE_EL (radians): in the horizon's,
+     * paler than the sky up there, it stood out as a white ghost. */
+    const HAZE_AZ = [0, 20, 50, 100, 180], HAZE_EL = [0.02, 0.08, 0.2, 0.45, 0.9];
     const rayU = {
         tRay: { value: null }, uRayMat: { value: new THREE.Matrix4() }, uRayOn: { value: 0 }, uRayRange: { value: 1 }, tEye: { value: null },
         tRay2: { value: null }, uRayMat2: { value: new THREE.Matrix4() }, uRayMix: { value: 0 },
@@ -48,6 +51,7 @@ export function setupAir(app) {
         uRaySunH: { value: new THREE.Vector2(1, 0) }, /* the sun's bearing, x and z (not the moon's: SUN_DIR is hers by night) */
         uRayCol: { value: new THREE.Color(0, 0, 0) }, uRaySun: { value: SUN_DIR },
         uMistY: { value: MIST_Y }, uMist: { value: MIST },
+        uHazeUp: { value: HAZE_EL.flatMap(() => HAZE_AZ.map(() => new THREE.Color())) }, /* the sky's, a row of HAZE_AZ per HAZE_EL */
         uHaze: { value: HAZE_AZ.map(() => new THREE.Color()) }, /* the horizon's colour at those angles off the sun (atmosphere) */
     };
     /* 0..1, how shaded the eye is (see eyeShade): worked out once a frame into a
@@ -160,15 +164,32 @@ vec3 lightShafts(vec3 p0, vec3 p1) {
     FOG.fog_pars_fragment = `#ifdef USE_FOG
 uniform vec3 fogColor;
 uniform float fogNear, fogFar;
-uniform vec3 uHaze[${HAZE_AZ.length}];
+uniform vec3 uHaze[${HAZE_AZ.length}], uHazeUp[${HAZE_AZ.length * HAZE_EL.length}];
 varying float vFogDepth;
 varying vec3 vFogWorld;
 uniform vec2 uRaySunH;
+/* degrees between v and the sun's bearing */
+float sunAz(vec2 v) {
+	float l = length(v) * length(uRaySunH);
+	return l > 1e-6 ? degrees(acos(clamp(dot(v, uRaySunH) / l, -1.0, 1.0))) : 90.0;
+}
 /* the horizon's colour towards v (HAZE_AZ) */
 vec3 hazeAt(vec2 v) {
-	float l = length(v) * length(uRaySunH), a = l > 1e-6 ? degrees(acos(clamp(dot(v, uRaySunH) / l, -1.0, 1.0))) : 90.0;
+	float a = sunAz(v);
 	vec3 c = uHaze[0];
 ${HAZE_AZ.slice(1).map((a, i) => `	c = mix(c, uHaze[${i + 1}], smoothstep(${HAZE_AZ[i].toFixed(1)}, ${a.toFixed(1)}, a));`).join("\n")}
+	return c;
+}
+/* the sky's colour behind d, a unit vector (HAZE_AZ, HAZE_EL) */
+vec3 hazeRow(int j, float a) {
+	vec3 c = uHazeUp[j];
+${HAZE_AZ.slice(1).map((a, i) => `	c = mix(c, uHazeUp[j + ${i + 1}], smoothstep(${HAZE_AZ[i].toFixed(1)}, ${a.toFixed(1)}, a));`).join("\n")}
+	return c;
+}
+vec3 hazeSky(vec3 d) {
+	float a = sunAz(d.xz), e = asin(clamp(d.y, 0.0, 1.0));
+	vec3 c = hazeRow(0, a);
+${HAZE_EL.slice(1).map((e, i) => `	if (e > ${HAZE_EL[i]}) c = mix(c, hazeRow(${(i + 1) * HAZE_AZ.length}, a), min((e - ${HAZE_EL[i]}) / ${(e - HAZE_EL[i]).toFixed(3)}, 1.0));`).join("\n")}
 	return c;
 }
 ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
@@ -190,7 +211,7 @@ ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
 		float fogFactor = 1.0 - (1.0 - smoothstep(fogNear, fogFar, vFogDepth)) * (1.0 - mist);
 		float Y = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
 		gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(Y), fogFactor * 0.6);
-		vec3 haze = hazeAt(rd.xz);
+		vec3 haze = hazeSky(rd / max(length(rd), 1e-3));
 		haze = mix(fogColor, haze, smoothstep(0.1, 0.5, length(rd.xz) / max(length(rd), 1e-3)));
 		gl_FragColor.rgb = mix(gl_FragColor.rgb, haze, fogFactor);
 		${RAYS > 0 ? "if (uRayHere > 0.5) gl_FragColor.rgb += quadMean(lightShafts(cameraPosition, vFogWorld));" : ""}
@@ -241,5 +262,5 @@ ${RAYS > 0 ? RAY_GLSL : "uniform float uMistY, uMist;"}
     mistBtn.addEventListener("click", () => { mistBtn.blur(); setMist(!(rayU.uMist.value > 0)); });
     app.on(app.keys, "keydown", e => { if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) setMist(!(rayU.uMist.value > 0)); });
 
-    Object.assign(app, { EYE_GLSL, HAZE_AZ, MIST_Y, setMist, RAYS, RAY_FAR, RAY_GLSL, fitFog, lookDist, patchFog, rayU });
+    Object.assign(app, { EYE_GLSL, HAZE_AZ, HAZE_EL, MIST_Y, setMist, RAYS, RAY_FAR, RAY_GLSL, fitFog, lookDist, patchFog, rayU });
 }

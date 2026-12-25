@@ -1,9 +1,10 @@
 /* anim.bin: what moves in the viewer: the frames of the animated block
  * textures (atlas.png has each one's first) and where flames and smoke
  * rise, which in the game are particles, in its code and not in the jar's
- * models. Optional, as solid.bin is.
+ * models; and the lanterns, still, but casting shadows as flames do (the
+ * viewer's lamps.js). Optional, as solid.bin is.
  *
- * "PANM", u32 1, then zlib-deflated, little-endian:
+ * "PANM", u32 2 (1: without the lanterns), then zlib-deflated, little-endian:
  * u16 textures, each: u16 x, y in the atlas (of the texture itself, inside
  *   its cell), u16 w, h, u16 frames, u16 steps, u16 1 to blend from a step
  *   to the next; per step u16 frame, u16 ticks (1/20 s); the frames, RGBA;
@@ -13,7 +14,7 @@
  *   (1/16 block, the world's), u16 kind (FX_*). */
 #include "prism.h"
 
-enum { FX_FLAME, FX_SOUL, FX_COPPER, FX_CANDLE, FX_CAMP, FX_SIGNAL, FX_FIRE };
+enum { FX_FLAME, FX_SOUL, FX_COPPER, FX_CANDLE, FX_CAMP, FX_SIGNAL, FX_FIRE, FX_LANTERN, FX_SOUL_LANTERN };
 
 /* the particles' textures: n of them, %d counting from 0 */
 static const struct { const char *ref; int n; } SPRITE[] = {
@@ -124,6 +125,10 @@ static void state_fx(const state_t *s, fx_t *f) {
         f->n = 1;
         f->kind = FX_FIRE;
         AT(0, 0.5f, 0.6f, 0.5f);
+    } else if (ENDS("lantern") && !IS("sea_lantern") && !IS("jack_o_lantern")) {
+        f->n = 1;
+        f->kind = soul ? FX_SOUL_LANTERN : FX_LANTERN;
+        AT(0, 0.5f, strstr(s->key, "hanging=true") ? 0.28f : 0.22f, 0.5f);
     }
 }
 
@@ -171,7 +176,7 @@ int pack_anim(bytes_t *file) {
     if (pts.n) bput(&b, pts.p, pts.n);
     uLongf cap = compressBound(b.n);
     uint8_t *f = xmalloc(8 + cap);
-    memcpy(f, "PANM\1\0\0\0", 8);
+    memcpy(f, "PANM\2\0\0\0", 8);
     int bad = compress2(f + 8, &cap, b.p, b.n, 6) != Z_OK;
     *file = (bytes_t){ f, 8 + cap, 8 + cap };
     free(b.p); free(pts.p); free(anim); free(fx);

@@ -1,5 +1,5 @@
 /*
- * Post-processing, with FX on: the scene drawn in two parts, light shafts,
+ * Post-processing, with FX on: the scene drawn in two parts, contact shade, light shafts,
  * depth of field, grading, bloom and tilt-shift.
  *
  * Effects (the FX button, F key, ?fx=0/1; remembered per browser): colour
@@ -67,7 +67,10 @@ void main() {
      * What counts is the light that falls there (alpha past 1, see patchLight)
      * and not how bright the pixel is: that lifted a texture's dark texels
      * more than its bright ones, and a lit wall went flat. What is brighter
-     * than its light explains (haze, a flame, the sky) goes by itself. */
+     * than its light explains (haze, a flame, the sky) goes by itself.
+     * White things in strong light (concrete in the noon sun, a wall by a
+     * lamp with the exposure up) would come out past white: they are eased
+     * back by that light, all of a face alike, so that it keeps its texture. */
     const GradeShader = {
         uniforms: { tDiffuse: { value: null }, uAspect: { value: 1 }, uSat: { value: 1 }, uGain: { value: new THREE.Vector3(1, 1, 1) }, uExp: { value: 1 },
                     uFrame: shotFrame },
@@ -81,8 +84,14 @@ void main() {
 	vec4 t = texture2D(tDiffuse, vUv);
 	if (any(isnan(t))) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
 	vec3 lin = clamp(t.rgb * uGain, 0.0, 64.0);
-	float lit = 0.5 * max(t.a - 1.0, 0.0), own = max(lin.r, max(lin.g, lin.b));
-	lin *= uExp / (1.0 + max(uExp - 1.0, 0.0) * min(max(lit, own - lit), 1.0));
+	float light = max(t.a - 1.0, 0.0), lit = 0.5 * light, own = max(lin.r, max(lin.g, lin.b));
+	float k = uExp / (1.0 + max(uExp - 1.0, 0.0) * min(max(lit, own - lit), 1.0)), y = 0.9 * light * k;
+	lin *= k;
+	if (y > 0.75) {
+		float tex = own / light, s = (0.75 + (y - 0.75) / (1.0 + (y - 0.75) / 0.5)) / y;
+		s = mix(1.0, s, smoothstep(0.45, 0.75, tex) * (1.0 - smoothstep(1.0, 1.4, tex)));
+		lin = mix(vec3(own * k), lin, 0.75 + 0.25 * s) * s;
+	}
 	vec3 c0 = pow(lin, vec3(1.0 / 2.2));
 	vec3 c = min(c0, 1.0), over = c0 - c;
 	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -137,6 +146,125 @@ void main() { float d = texture2D(t, vUv).r; gl_FragColor = vec4(uProj[3][2] / (
         },
         free() { this.col.setSize(1, 1); this.z.setSize(1, 1); },
     };
+    /* Contact shade (?ao= its strength, 0 = none): what stands on a face, or
+     * meets it, darkens it within AO_R blocks, finer than the bake's light at
+     * the blocks' corners has it. Worked out from the depth of the first part,
+     * AO_TAPS round each pixel, their spiral turned in a 4 x 4 pattern that the
+     * blur after takes out whole, so no grain is left. Only on faces square to
+     * the world: a plant's, slanting and swaying, would flicker with it. In a
+     * photo's tile what lies outside it comes from the whole view's depth. */
+    const AO = q.has("ao") ? Number(q.get("ao")) : 1.1, AO_R = 0.6, AO_TAPS = 12;
+    const contact = {
+        a: new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false }),
+        b: new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false }),
+        quad: new FullScreenQuad(null),
+        find: new THREE.ShaderMaterial({
+            uniforms: { tDepth: { value: null }, uProj: { value: new THREE.Matrix4() }, uInv: { value: new THREE.Matrix4() },
+                        uWorld: { value: new THREE.Matrix3() }, uPx: { value: new THREE.Vector2() }, uK: { value: 1 },
+                        uFrame: shotFrame, tFullZ: waterU.tFullZ, uProjFull: waterU.uProjFull, uFullOn: waterU.uFullOn },
+            vertexShader: FULLSCREEN_VS,
+            fragmentShader: `uniform sampler2D tDepth, tFullZ;
+uniform mat4 uProj, uInv, uProjFull;
+uniform vec4 uFrame;
+uniform float uK, uFullOn;
+uniform mat3 uWorld;
+uniform vec2 uPx;
+varying vec2 vUv;
+vec3 at(vec2 uv) { vec4 p = uInv * vec4(vec3(uv, texture2D(tDepth, uv).r) * 2.0 - 1.0, 1.0); return p.xyz / p.w; }
+vec3 around(vec2 uv) {
+	if (uFullOn < 0.5 || (uv == clamp(uv, 0.0, 1.0))) return at(uv);
+	uv = uFrame.xy + uv * uFrame.zw;
+	float z = texture2D(tFullZ, uv).r;
+	return vec3((uv * 2.0 - 1.0) * -z / vec2(uProjFull[0][0], uProjFull[1][1]), z);
+}
+void main() {
+	gl_FragColor = vec4(1.0);
+	if (texture2D(tDepth, vUv).r >= 0.999999) return;
+	vec3 P = at(vUv);
+	/* its radius on screen; next to nothing where that is a pixel or two */
+	vec2 rad = vec2(uProj[0][0], uProj[1][1]) * ${AO_R.toFixed(3)} * 0.5 / -P.z;
+	float px = rad.y * uPx.y / uK, fade = smoothstep(2.0, 7.0, px);
+	if (fade <= 0.0) return;
+	rad *= min(1.0, 0.12 * uK / rad.y); /* no wider than this share of the view, up close */
+	/* the face's normal, by the nearer neighbour each way, so edges keep theirs */
+	vec2 e = 1.0 / uPx;
+	vec3 l = P - at(vUv - vec2(e.x, 0.0)), r = at(vUv + vec2(e.x, 0.0)) - P, d = P - at(vUv - vec2(0.0, e.y)), u = at(vUv + vec2(0.0, e.y)) - P;
+	vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(d.z) < abs(u.z) ? d : u));
+	vec3 w = abs(uWorld * n);
+	float square = smoothstep(0.93, 0.98, max(w.x, max(w.y, w.z)));
+	/* a pixel on an edge has a normal of neither face: marked, for the blur to fill in */
+	if (square <= 0.0) { gl_FragColor.g = 0.0; return; }
+	vec2 c = mod(floor(gl_FragCoord.xy), 4.0);
+	float turn = (c.x + 4.0 * mod(c.y + 2.0 * c.x, 4.0)) / 16.0, sum = 0.0;
+	for (int i = 0; i < ${AO_TAPS}; i++) {
+		float a = (float(i) * 0.381966 + turn) * 6.2831853, q = (float(i) + 0.3 + 0.7 * fract(turn * 5.0)) / ${AO_TAPS}.0;
+		vec3 v = around(vUv + vec2(cos(a), sin(a)) * rad * q) - P;
+		float vv = dot(v, v), vn = dot(v, n) - 0.012 - 0.0015 * -P.z;
+		sum += max(vn, 0.0) / sqrt(vv + 1e-4) * max(1.0 - vv / ${(AO_R * AO_R).toFixed(4)}, 0.0);
+	}
+	float o = 1.0 - exp(-sum * ${(7 * AO / AO_TAPS).toFixed(4)});
+	gl_FragColor = vec4(1.0 - o * fade * square, 1.0, 1.0, 1.0);
+}`,
+        }),
+        /* the mean of the 4 x 4 pattern, of those at about its depth; a marked
+         * pixel's from the rest where they are most of it (not among leaves) */
+        blur: new THREE.ShaderMaterial({
+            uniforms: { tDepth: { value: null }, tAo: { value: null }, uPx: { value: new THREE.Vector2() }, uNF: { value: new THREE.Vector2() } },
+            vertexShader: FULLSCREEN_VS,
+            fragmentShader: `uniform sampler2D tDepth, tAo;
+uniform vec2 uPx, uNF;
+varying vec2 vUv;
+float z(vec2 uv) { return uNF.x * uNF.y / (uNF.y - texture2D(tDepth, uv).r * (uNF.y - uNF.x)); }
+void main() {
+	float z0 = z(vUv), sum = 0.0, ws = 0.0, n = 0.0, tol = 0.03 + 0.012 * z0;
+	for (int y = -2; y < 2; y++)
+		for (int x = -2; x < 2; x++) {
+			vec2 uv = vUv + vec2(x, y) / uPx;
+			float w = max(1.0 - abs(z(uv) - z0) / tol, 0.0) + 1e-3;
+			vec2 t = texture2D(tAo, uv).rg;
+			sum += t.r * t.g * w; ws += t.g * w; n += t.g;
+		}
+	gl_FragColor = vec4(vec3(n < 8.0 ? 1.0 : sum / ws), 1.0);
+}`,
+        }),
+        /* times the scene, less on what is bright by itself (a lamp) */
+        mul: new THREE.ShaderMaterial({
+            uniforms: { tAo: { value: null }, tCol: { value: null } },
+            vertexShader: FULLSCREEN_VS,
+            fragmentShader: `uniform sampler2D tAo, tCol;
+varying vec2 vUv;
+void main() {
+	vec3 c = texture2D(tCol, vUv).rgb;
+	float k = 1.0 - smoothstep(1.0, 2.5, max(c.r, max(c.g, c.b)));
+	gl_FragColor = vec4(vec3(1.0 - k * (1.0 - texture2D(tAo, vUv).r)), 1.0);
+}`,
+            depthTest: false, depthWrite: false, transparent: true,
+            blending: THREE.CustomBlending, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor,
+            blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
+        }),
+        render(renderer, target) {
+            const w = target.width, h = target.height;
+            this.a.setSize(w, h); this.b.setSize(w, h);
+            const go = (m, to) => { this.quad.material = m; renderer.setRenderTarget(to); this.quad.render(renderer); };
+            const f = this.find.uniforms, b = this.blur.uniforms;
+            f.tDepth.value = b.tDepth.value = target.depthTexture;
+            f.uProj.value.copy(camera.projectionMatrix);
+            f.uInv.value.copy(camera.projectionMatrixInverse);
+            f.uWorld.value.setFromMatrix4(camera.matrixWorld);
+            f.uK.value = app.shot ? app.shot.k : 1;
+            f.uPx.value.set(w, h); b.uPx.value.set(w, h);
+            b.uNF.value.set(camera.near, camera.far);
+            b.tAo.value = this.a.texture;
+            this.mul.uniforms.tAo.value = this.b.texture;
+            this.mul.uniforms.tCol.value = target.texture;
+            go(this.find, this.a);
+            go(this.blur, this.b);
+            const ac = renderer.autoClear;
+            renderer.autoClear = false;
+            go(this.mul, target);
+            renderer.autoClear = ac;
+        },
+    };
     class SplitRenderPass extends Pass {
         constructor() { super(); this.needsSwap = false; }
         render(renderer, writeBuffer, readBuffer) {
@@ -144,6 +272,7 @@ void main() { float d = texture2D(t, vUv).r; gl_FragColor = vec4(uProj[3][2] / (
             camera.layers.set(0);
             camera.layers.enable(LAYER_FLAME);
             renderer.render(scene, camera);
+            if (AO > 0) contact.render(renderer, readBuffer);
             if (shotGrab.want) { shotGrab.take(renderer, readBuffer); renderer.setRenderTarget(readBuffer); }
             waterU.tScene.value = readBuffer.texture;
             waterU.tSceneDepth.value = dofDepth.value = readBuffer.depthTexture;
@@ -479,13 +608,16 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
     /* The miniature blur only reads right from a middle distance looking down:
      * up close it smears what is in view, far out the map is already small,
      * and near the horizon it blurs the sky. Full radius from 120 to 450
-     * blocks out, fading to none at 40 and 1000, and with a shallow pitch. */
-    const TILT_MAX = 6.0;
+     * blocks out, fading to none at 40 and 1000, and with a shallow pitch.
+     * None with the horizon in the frame: that is a landscape, and blurred it
+     * looked a model of one. Full with it TILT_CLEAR degrees over the top. */
+    const TILT_MAX = 6.0, TILT_CLEAR = 12;
     function fitTilt() {
         const d = app.lookDist();
         const pitch = Math.asin(Math.min(1, (camera.position.y - controls.target.y) / camera.position.distanceTo(controls.target)));
         const s = THREE.MathUtils.smoothstep(d, 40, 120) * (1 - THREE.MathUtils.smoothstep(d, 450, 1000))
-                * THREE.MathUtils.smoothstep(pitch, 0.15, 0.45);
+                * THREE.MathUtils.smoothstep(pitch, 0.15, 0.45)
+                * THREE.MathUtils.smoothstep(THREE.MathUtils.radToDeg(pitch) - camera.fov / 2, 0, TILT_CLEAR);
         const r = TILT_MAX * s;
         tiltH.uniforms.uMax.value = tiltV.uniforms.uMax.value = r;
         /* not in a photo: its blur is as wide a share of the picture at any size,

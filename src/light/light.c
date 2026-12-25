@@ -89,10 +89,9 @@ static inline int ray_stops(int x, int y, int z, int *pass) {
 }
 
 /* 1 if the ray from o along d leaves the grid (or goes maxd) without
- * entering an occluding voxel (past leaf's LEAF_PASS leaves). The starting
- * voxel is not tested. */
-int ray_free(const float o[3], const float d[3], float maxd, int leaf) {
-    int pass = leaf ? LEAF_PASS : 0;
+ * entering an occluding voxel, past up to *pass leaf voxels, which it takes
+ * off *pass. The starting voxel is not tested. */
+static int ray_through(const float o[3], const float d[3], float maxd, int *pass) {
     int ix = (int)floorf(o[0]), iy = (int)floorf(o[1]), iz = (int)floorf(o[2]);
     int step[3]; float tmax[3], tdel[3];
     const int ip[3] = { ix, iy, iz };
@@ -113,7 +112,7 @@ int ray_free(const float o[3], const float d[3], float maxd, int leaf) {
         if (iy > occ_top && step[1] >= 0) return 1;
         if (iy < 0) return 0;
         if (occ_at(ix, iy, iz) && !occ_miss(ix, iy, iz, o, d, tin, fminf(fminf(tmax[0], tmax[1]), tmax[2]))
-            && ray_stops(ix, iy, iz, &pass)) return 0;
+            && ray_stops(ix, iy, iz, pass)) return 0;
         int cell = step[1] >= 0 ? hm_skip(ix, iy, iz) : 0;
         float te = cell ? hm_exit(o, d, ix, iz, cell) : 0;
         /* only ever forwards: a ray starting on a cell's edge has its exit
@@ -134,6 +133,12 @@ int ray_free(const float o[3], const float d[3], float maxd, int leaf) {
         }
     }
     return 1;
+}
+
+/* the same, past LEAF_PASS leaves for a leaf face (leaf) */
+int ray_free(const float o[3], const float d[3], float maxd, int leaf) {
+    int pass = leaf ? LEAF_PASS : 0;
+    return ray_through(o, d, maxd, &pass);
 }
 
 /* Sun shadows are split by how far along the ray the topmost blocker
@@ -290,13 +295,27 @@ static float block_flood_at(const float p[3], const float n[3]) {
  * without entering an occluding voxel before it; tr times what each
  * filter on the way lets through. */
 static int ray_to(const float o[3], const float d[3], float maxd, int tx, int ty, int tz, float tr[3]) {
-    int ix = (int)floorf(o[0]), iy = (int)floorf(o[1]), iz = (int)floorf(o[2]);
+    /* A corner is on the line between voxels: it starts in the one the ray
+     * goes into. Taken by rounding down, a corner of a wall where a pillar
+     * stands out of it began inside the pillar and was lit through it, or
+     * was dark by the block under it that the ray only touches. */
+    int ip[3], edge = 0;
+    for (int a = 0; a < 3; a++) {
+        float r = roundf(o[a]);
+        int on = fabsf(o[a] - r) < 1e-4f;
+        ip[a] = on ? (int)r - (d[a] < 0) : (int)floorf(o[a]);
+        edge |= on;
+    }
+    int ix = ip[0], iy = ip[1], iz = ip[2];
     int step[3]; float tmax[3], tdel[3];
-    const int ip[3] = { ix, iy, iz };
     for (int a = 0; a < 3; a++) {
         if (d[a] > 1e-7f) { step[a] = 1; tdel[a] = 1 / d[a]; tmax[a] = (ip[a] + 1 - o[a]) / d[a]; }
         else if (d[a] < -1e-7f) { step[a] = -1; tdel[a] = -1 / d[a]; tmax[a] = (o[a] - ip[a]) / -d[a]; }
         else { step[a] = 0; tdel[a] = 1e30f; tmax[a] = 1e30f; }
+    }
+    if (edge && !(ix == tx && iy == ty && iz == tz) && ix >= 0 && iz >= 0 && ix < GW && iz < GW && iy >= 0 && iy < grid_h) {
+        float tout = fminf(fminf(tmax[0], tmax[1]), tmax[2]);
+        if (tout > 0.02f && occ_at(ix, iy, iz) && !occ_miss(ix, iy, iz, o, d, 0.01f, tout)) return 0;
     }
     for (;;) {
         if (ix == tx && iy == ty && iz == tz) return 1;
@@ -334,6 +353,15 @@ static int ray_to(const float o[3], const float d[3], float maxd, int tx, int ty
  * fourth powers: many lamps come to little more than the nearest, or a
  * town's would add up to daylight. */
 #define BLOCK_FILL 0.30f
+/* Where no sky is seen the light goes on from wall to floor to ceiling: a
+ * room's bounce, this much of what the lamps shine on in the faces around
+ * (lamp_bounce). A barrel's side turned from each lamp was black in a well
+ * lit room. Taken from the game's light instead, which comes through a window
+ * and round its edge, the wall outside under a lit one glowed. Added by
+ * fourth powers, as the tails are, so what a lamp shines on stays as it was. */
+#define ROOM_BOUNCE 1.00f
+/* the share of the sky that makes it out of doors */
+#define ROOM_SKY 0.35f
 #define TAIL_REACH(e) (12 + 1.2f * (e))
 #define TAIL_MAX 30 /* the most of it; within MARGIN */
 #define TAIL_GAIN 0.28f
@@ -350,11 +378,45 @@ static const float BLK_TAP[BLK_TAPS][3] = {
 
 static float lvl_curve(float l) { return l / (4 - 3 * l); }
 
+/* How lit by lamps the face f of the voxel at x, y, z is at its middle, 0..1:
+ * as block_light_at has it, but one ray to each and no light but theirs. */
+float lamps_on_face(int x, int y, int z, int f) {
+    const int *n = DIRV[f];
+    const float o[3] = { x + 0.5f + n[0] * 0.6f, y + 0.5f + n[1] * 0.6f, z + 0.5f + n[2] * 0.6f };
+    int c0[3], c1[3];
+    for (int a = 0; a < 3; a++) {
+        int lim = (a == 1 ? EMIT_CH : EMIT_CW) - 1;
+        c0[a] = (int)floorf((o[a] - 15) / EMIT_CELL);
+        c1[a] = (int)floorf((o[a] + 15) / EMIT_CELL);
+        c0[a] = c0[a] < 0 ? 0 : c0[a];
+        c1[a] = c1[a] > lim ? lim : c1[a];
+    }
+    float dark = 1;
+    for (int cy = c0[1]; cy <= c1[1]; cy++)
+        for (int cz = c0[2]; cz <= c1[2]; cz++)
+            for (int cx = c0[0]; cx <= c1[0]; cx++) {
+                size_t c = ((size_t)cy * EMIT_CW + cz) * EMIT_CW + cx;
+                for (uint32_t k = emc[c]; k < emc[c + 1] && dark > 0.05f; k++) {
+                    const emitter_t *e = &emv[k];
+                    float d[3] = { e->x + 0.5f - o[0], e->y + 0.5f - o[1], e->z + 0.5f - o[2] };
+                    float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    if (d2 >= (float)(e->e * e->e) || d2 < 1e-6f) continue;
+                    float dist = sqrtf(d2), ndl = (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) / dist;
+                    if (ndl <= 0) continue;
+                    float l = fminf(lvl_curve((e->e - dist) / 15) * (0.15f + 0.95f * ndl), 1), tr[3] = { 1, 1, 1 };
+                    if (l < 0.01f) continue;
+                    for (int a = 0; a < 3; a++) d[a] /= dist;
+                    if (ray_to(o, d, dist + 1, e->x, e->y, e->z, tr)) dark *= 1 - l * (tr[0] + tr[1] + tr[2]) / 3;
+                }
+            }
+    return 1 - dark;
+}
+
 /* out: the block light at p for normal n, per channel (coloured by what it
- * comes through); bcol: its colour, in BCOL_Q - the lights' own (ecol),
+ * comes through), sky the share of the sky it sees; bcol: its colour, in BCOL_Q - the lights' own (ecol),
  * mixed by how much each gives (one out of sight a tenth as much, so the
  * fill round a corner takes their colour too), BLOCK_COL with none. */
-static void block_light_at(const float p[3], const float n[3], float out[3], uint8_t bcol[3]) {
+static void block_light_at(const float p[3], const float n[3], float sky, float out[3], uint8_t bcol[3]) {
     for (int c = 0; c < 3; c++) out[c] = 0;
     double mix[3] = { 0 }, mw = 0;
     float tail[3] = { 0 }; /* sums of fourth powers */
@@ -390,6 +452,16 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
                      * that, were the darkest thing around it. */
                     int in = es->flame && fabsf(p[0] - e->x - 0.5f) < 0.501f && fabsf(p[1] - e->y - 0.5f) < 0.501f &&
                              fabsf(p[2] - e->z - 0.5f) < 0.501f;
+                    if (in) {
+                        /* not the ground round a pit one burns in: its corners are
+                         * the block's too, but it faces away, and a bright patch
+                         * with points lay about the pit */
+                        const float c[3] = { p[0] - e->x - 0.5f, p[1] - e->y - 0.5f, p[2] - e->z - 0.5f };
+                        int rim = 1;
+                        for (int a = 0; a < 3; a++)
+                            rim &= fabsf(n[a]) > 0.5f ? c[a] * n[a] > 0.499f : fabsf(c[a]) > 0.499f;
+                        in = !rim;
+                    }
                     if (in) ndl = 0.4f + 0.6f * fmaxf(ndl, 0);
                     if (ndl <= 0) continue;
                     /* a face turned to it a little more than all, one edge on
@@ -438,9 +510,10 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
                     if ((e->e - dist) / 15 > flood) flood = (e->e - dist) / 15;
                 }
             }
+    float room = flood > 0 && sky < ROOM_SKY ? ROOM_BOUNCE * (1 - sky / ROOM_SKY) * lamp_bounce(p, n) : 0;
     for (int c = 0; c < 3; c++) {
         float b = 1 - dark[c] * (1 - BLOCK_FILL * lvl_curve(flood)), b2 = b * b;
-        out[c] = fminf(sqrtf(sqrtf(b2 * b2 + tail[c])), 1);
+        out[c] = fminf(sqrtf(sqrtf(b2 * b2 + tail[c] + room * room * room * room)), 1);
     }
     if (mw > 0)
         for (int c = 0; c < 3; c++) {
@@ -450,6 +523,12 @@ static void block_light_at(const float p[3], const float n[3], float out[3], uin
 }
 
 #define SKY_RANGE 20.0f
+
+/* The sky's light through leaves: LEAF_SKY of it past each leaf voxel, none
+ * past LEAF_SKY_MAX. Taken as solid, one leaf hid the sky, and a wood's floor
+ * was as dark and as flat as a cave. */
+#define LEAF_SKY 0.92f
+#define LEAF_SKY_MAX 8
 
 #define WATER_EXT 0.10f /* light lost per block of water above */
 
@@ -467,12 +546,63 @@ float sun_only = -1;
 
 void light_one_sun(float th) { sun_only = th; }
 
+/* Whether p is in an occluder that fills its voxel (a stair's own tread lies in the stair's). */
+static int whole_block(const float p[3]) {
+    int x = (int)floorf(p[0]), y = (int)floorf(p[1]), z = (int)floorf(p[2]);
+    if (x < 0 || z < 0 || x >= GW || z >= GW || y < 0 || y >= grid_h || !occ_at(x, y, z)) return 0;
+    const state_t *st = &states[gget(x, y, z)];
+    return st->shape && st->shape->full_cube;
+}
+
+/* Whether sp, on a face with normal n, is deep in shade from d: hidden, and
+ * the face a block around it (the quads this corner lights) too. Near
+ * blockers are the viewer's map's to draw, but it knows only the topmost one:
+ * under a far one's edge (a tower over a house) the near roof was not in it,
+ * and the sun came through. Away from any edge the bake can take them. */
+static int sun_deep(const float sp[3], const float n[3], const float d[3]) {
+    if (ray_free(sp, d, 200, 0)) return 0;
+    int a = fabsf(n[0]) > 0.5f ? 1 : 0, b = fabsf(n[2]) > 0.5f ? 1 : 2; /* the face's own axes */
+    /* a corner sunk in blocks (a plant's foot) says nothing of the part in view */
+    int sunk = 0;
+    for (int k = 0; k < 4; k++) {
+        float q[3] = { sp[0], sp[1], sp[2] };
+        q[a] += k & 1 ? 0.02f : -0.02f; q[b] += k & 2 ? 0.02f : -0.02f;
+        sunk += whole_block(q);
+    }
+    if (sunk == 4) return 0;
+    for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j++) {
+            if (!i && !j) continue;
+            float q[3] = { sp[0], sp[1], sp[2] }, m[3] = { sp[0], sp[1], sp[2] };
+            q[a] += i * 0.98f; q[b] += j * 0.98f;
+            m[a] += i * 0.5f; m[b] += j * 0.5f;
+            /* into a wall: the face ends there */
+            if (whole_block(m)) continue;
+            if (ray_free(q, d, 200, 0)) return 0;
+        }
+    return 1;
+}
+
+/* ... and stays so half a sample of the arc either way: the samples are 11
+ * degrees apart, and a shorter spell of sun between two was lost. */
+static int sun_deep_about(const float sp[3], const float n[3], float th) {
+    for (int k = 0; k < 5; k++) {
+        static const float at[5] = { 0, -0.5f, 0.5f, -0.25f, 0.25f };
+        float t = th + at[k] * (3.14159265f / SUN_SAMPLES), d[3];
+        if (t <= 0 || t >= 3.14159265f) continue;
+        sun_at(t, d);
+        if (n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0 && !sun_deep(sp, n, d)) return 0;
+    }
+    return 1;
+}
+
 /* a leaf face takes the sun from behind too, through its leaves; tr as
- * ray_far_vis has it */
-static int sun_sees(const float sp[3], const float n[3], float th, int leaf, float tr[3]) {
+ * ray_far_vis has it; deep: not where the face is deep in shade (sun_deep_about) */
+static int sun_sees(const float sp[3], const float n[3], float th, int leaf, int deep, float tr[3]) {
     float d[3];
     sun_at(th, d);
-    return (leaf || n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0) && ray_far_vis(sp, d, 200, leaf, tr) >= 0.5f;
+    return (leaf || n[0] * d[0] + n[1] * d[1] + n[2] * d[2] > 0) && ray_far_vis(sp, d, 200, leaf, tr) >= 0.5f &&
+           !(deep && !leaf && sun_deep_about(sp, n, th));
 }
 
 /* Where along the arc (0..pi) the sun gets past far blockers to p, facing
@@ -491,7 +621,7 @@ static int sun_window(const float p[3], const float n[3], int leaf, uint8_t w[4]
      * whose neighbours would otherwise shade a whole corner */
     float sp[3] = { p[0] + n[0] * 0.1f, p[1] + n[1] * 0.1f, p[2] + n[2] * 0.1f };
     if (sun_only >= 0) { /* one angle: the whole arc or none of it */
-        if (sun_sees(sp, n, sun_only, leaf, filt)) {
+        if (sun_sees(sp, n, sun_only, leaf, 1, filt)) {
             if (filt[0] < 0) filt[0] = filt[1] = filt[2] = 1;
             return 1;
         }
@@ -500,12 +630,16 @@ static int sun_window(const float p[3], const float n[3], int leaf, uint8_t w[4]
     }
     const float PI = 3.14159265f, step = PI / SUN_SAMPLES;
     float iv[SUN_SAMPLES + 1][2];
-    int nw = 0, prev = 0;
-    float prev_th = 0;
+    int nw, prev, deep = 1;
+    float prev_th;
+again:
+    nw = prev = nseen = 0;
+    prev_th = 0;
+    fs[0] = fs[1] = fs[2] = 0;
     for (int i = 0; i < SUN_SAMPLES; i++) {
         float th = (i + 0.5f) * step;
         float tr[3] = { 1, 1, 1 };
-        int v = sun_sees(sp, n, th, leaf, tr);
+        int v = sun_sees(sp, n, th, leaf, deep, tr);
         if (v && tr[0] >= 0) {
             for (int c = 0; c < 3; c++) fs[c] += tr[c];
             nseen++;
@@ -515,7 +649,7 @@ static int sun_window(const float p[3], const float n[3], int leaf, uint8_t w[4]
             if (i)
                 for (int k = 0; k < SUN_REFINE; k++) {
                     float mid = (lo + hi) * 0.5f;
-                    if (sun_sees(sp, n, mid, leaf, NULL) == v) hi = mid; else lo = mid;
+                    if (sun_sees(sp, n, mid, leaf, deep, NULL) == v) hi = mid; else lo = mid;
                 }
             float edge = i ? (lo + hi) * 0.5f : 0;
             if (v) iv[nw][0] = edge;
@@ -525,6 +659,8 @@ static int sun_window(const float p[3], const float n[3], int leaf, uint8_t w[4]
         prev_th = th;
     }
     if (prev) iv[nw++][1] = PI;
+    /* deep shade is not worth a window of sun: left to the map if it makes too many */
+    if (nw > 2 && deep) { deep = 0; goto again; }
     if (nseen)
         for (int c = 0; c < 3; c++) filt[c] = fs[c] / nseen;
     while (nw > 2) {
@@ -563,12 +699,19 @@ static void bake(const float p[3], const float n[3], int leaf, float out[3], flo
     /* sky: the whole upper dome seen from the air in front of the face, so
      * an open wall sees as much sky as open ground */
     float so[3] = { p[0] + n[0] * 0.3f, p[1] + n[1] * 0.3f, p[2] + n[2] * 0.3f };
-    int open = 0;
-    for (int i = 0; i < SKY_RAYS; i++) open += ray_free(so, sky_dirs[i], SKY_RANGE, 0);
+    float seen = 0;
+    for (int i = 0; i < SKY_RAYS; i++) {
+        int left = LEAF_SKY_MAX;
+        if (!ray_through(so, sky_dirs[i], SKY_RANGE, &left)) continue;
+        float t = 1;
+        for (; left < LEAF_SKY_MAX; left++) t *= LEAF_SKY;
+        seen += t;
+    }
+    int open = (int)lrintf(seen); /* as the tiles keep it */
     float sky = SKY_FLOOR + (1 - SKY_FLOOR) * (float)open / SKY_RAYS;
     float shade = face_shade(n, leaf);
     float blk[3], bc[3];
-    block_light_at(p, n, blk, bcol);
+    block_light_at(p, n, (float)open / SKY_RAYS, blk, bcol);
     {   /* saturated by the strength the tiles keep (R[1]), so they match */
         double b = lrintf(fmaxf(fmaxf(blk[0], blk[1]), blk[2]) * 255) / 255.0;
         for (int c = 0; c < 3; c++) bc[c] = (float)block_sat(bcol[0] / 255.0 * 2, bcol[1] / 255.0 * 2, bcol[2] / 255.0 * 2, c, b);

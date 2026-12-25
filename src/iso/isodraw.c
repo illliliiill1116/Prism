@@ -512,7 +512,7 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             lamp = fmaxf(lamp, blk);
         }
         /* more of a near fire's light where there is little daylight (the viewer's POOL) */
-        float pool = (POOL - S->blk) * smoothstepf(0.18f, 0.5f, lamp) * (1 - smoothstepf(0.12f, 0.42f, day));
+        float pool = (POOL - S->blk) * smoothstepf(0.12f, 0.42f, lamp) * (1 - smoothstepf(0.12f, 0.42f, day));
         for (int c = 0; c < 3; c++) vc[c] += C[12 + c] / 255.0f * pool;
         float sl[3];
         if (plant || leaf) {
@@ -531,7 +531,11 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
         any_sun |= lit;
         for (int c = 0; c < 3; c++) {
             l->dark[i][c] = powlin(vc[c] * 2);
-            l->lit[i][c] = lit ? powlin((vc[c] + sl[c]) * 2) : l->dark[i][c];
+            /* in the sun lamps fill up to full light and no further (the viewer's sunned) */
+            float la = C[12 + c] / 255.0f * (S->blk + pool), sum = vc[c] - la + sl[c], room = fmaxf(0.5f - sum, 0);
+            float h = fmaxf(1 - fabsf(la - room) / 0.1f, 0);
+            sum = fmaxf(sum + fmaxf(fminf(la, room) - h * h * 0.025f, 0), vc[c]);
+            l->lit[i][c] = lit ? powlin(sum * 2) : l->dark[i][c];
         }
         if (I->shadows) {
             float ps[3] = { p[0] + ns[0] * push, p[1] + ns[1] * push, p[2] + ns[2] * push };

@@ -183,12 +183,14 @@ place. Embedded, the same names are `createViewer`'s options.
 | `fly=1`, `walk=1`, `fov=<deg>` | Fly mode, walking (with `fly=1`), field of view |
 | `fx=0` | Start with the effects off |
 | `ev=`, `wb=`, `fstop=`, `mini=1` | Exposure (raised, it lifts the dark and spares what is well lit), white balance, aperture, miniature blur |
-| `wave=`, `ripple=` | Plant sway and water ripple strength (0 = still) |
-| `anim=0` | No animation: textures and firelight stand still, no flames or smoke |
+| `wave=`, `ripple=` | Wind on plants and water ripple strength (0 = still) |
+| `anim=0` | No animation: textures and firelight stand still, no flames or smoke, no live lamp shadows |
 | `lamps=` | How bright lamps are in the water's mirror at night (1, 0 = no brighter than the rest) |
 | `rays=`, `mist=`, `stars=`, `bloom=`, `sat=` | Light shafts, ground mist, stars, bloom and saturation strength |
+| `ao=` | Contact shade strength: the soft dark where things meet (0 = off, 1.1 = as it is) |
 | `glow=` | How bright light-giving blocks are (5) |
-| `shadow=0` | No live shadow map, only the baked shadows |
+| `shadow=0` | No live shadow maps, only the baked shadows |
+| `lampshadow=0` | No live shadows by lamplight; saves about 160 MB of graphics memory |
 | `sunspeed=` | How fast the day goes by with **T**, in degrees a second (1: a day in 6 minutes) |
 | `pr=`, `budget=` | Fixed pixel ratio; most quads drawn, in millions (8; 2 on a phone or with 4 GB or less) |
 | `diag`, `diag&bench` | Diagnostics on screen; with `bench`, frame timings once the tiles are in |
@@ -262,8 +264,11 @@ models from the jar and bakes light at every quad corner:
   tail reaches further than the game's light (up to 30 blocks).
 - **Bounce:** sunlight reflected off the lit faces around the corner.
 
-The viewer then lights each corner for wherever the sun is. A live shadow
-map adds the hard shadows of small things nearby: steps, fences, grass.
+The viewer then lights each corner for wherever the sun is. Within about 130
+blocks of the eye live shadow maps take over the sun's shadows, sharp close to
+what casts them and softer farther from it; beyond, the baked ones remain.
+The nearest 60 flames and lanterns cast live shadows too, up to 40 blocks from
+the eye.
 
 Each region is cut into 64-block tiles at three levels of detail:
 

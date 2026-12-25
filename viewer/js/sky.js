@@ -12,7 +12,7 @@
 import * as THREE from "three";
 
 export function setupSky(app) {
-    const { HAZE_AZ, NIGHT_HORIZON, NIGHT_REFL_HIGH, NIGHT_REFL_LOW, NIGHT_ZENITH, RAYS, RAY_FAR, RAY_GLSL, SKY_SUN, SUN_COL,
+    const { HAZE_AZ, HAZE_EL, NIGHT_HORIZON, NIGHT_REFL_HIGH, NIGHT_REFL_LOW, NIGHT_ZENITH, RAYS, RAY_FAR, RAY_GLSL, SKY_SUN, SUN_COL,
             SUN_TILT, q, rayU, scene, skyU } = app;
     /* The sky's colour by single scattering (Nishita): along the view ray,
      * sunlight that reached each point through the air, scattered towards the
@@ -141,6 +141,17 @@ export function setupSky(app) {
         HAZE_AZ.forEach((a, k) => {
             const i = (jh * SKY_W + Math.round(a / 180 * (SKY_W - 1))) * 3;
             rayU.uHaze.value[k].setRGB(skyRaw[i], skyRaw[i + 1], skyRaw[i + 2]).add(nh);
+        });
+        /* and higher up, for what stands above it, as the dome shows it */
+        const nz = NIGHT_ZENITH.clone().convertSRGBToLinear().multiplyScalar(n), night = new THREE.Color();
+        HAZE_EL.forEach((el, r) => {
+            const j = Math.sqrt(el / (Math.PI / 2)) * (SKY_H - 1), j0 = Math.floor(j), f = j - j0;
+            night.copy(nh).lerp(nz, THREE.MathUtils.smoothstep(Math.sin(el), 0, 0.55));
+            HAZE_AZ.forEach((a, k) => {
+                const i = Math.round(a / 180 * (SKY_W - 1));
+                const at = c => skyRaw[(j0 * SKY_W + i) * 3 + c] * (1 - f) + skyRaw[((j0 + 1) * SKY_W + i) * 3 + c] * f;
+                rayU.uHazeUp.value[r * HAZE_AZ.length + k].setRGB(at(0), at(1), at(2)).add(night);
+            });
         });
         rayU.uRaySunH.value.set(SKY_SUN.x, SKY_SUN.z);
         /* what the dome is mixed towards below the horizon, the fog, and the water's reflection */

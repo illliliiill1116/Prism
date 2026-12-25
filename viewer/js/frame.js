@@ -108,6 +108,7 @@ export function setupFrame(app) {
         updateWaves(waveU.uTime.value);
         if (app.map) app.updateTiles();
         const animated = app.updateAnim();
+        if (!app.shot) app.drawLamps();
         if (!app.shot) renderShadow(); /* its fit follows the frustum: a photo's tiles keep the whole view's */
         faceCullAll(null);
         if (app.fx) fitTilt();

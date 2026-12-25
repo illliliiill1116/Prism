@@ -13,7 +13,7 @@ const workerUrl = workerSrc.origin === location.origin ? workerSrc
     : URL.createObjectURL(new Blob([`import ${JSON.stringify(workerSrc.href)};`], { type: "text/javascript" }));
 
 export function setupMap(app) {
-    const { LAYER_FILTER, LAYER_OVER, MSAA, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, camera, controls, depthMat, depthMats,
+    const { LAYER_FILTER, LAYER_OVER, MSAA, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WIND_LEAN, camera, controls, depthMat, depthMats,
             draw, fitFog, info, patchCutout, patchGlass, glassFilter, patchLight, patchWater, q, renderer, requestDraw, rippleU, scene, setFx,
             shadowBox, shadowMeshes, shadowOn, zoomK } = app;
 
@@ -409,6 +409,7 @@ export function setupMap(app) {
         scene.remove(region.group);
         for (const m of region.mats) {
             for (const d of depthMats.get(m) || []) if (d) d.dispose();
+            app.dropLampMat(m);
             depthMats.delete(m);
             if (m.userData.filter) m.userData.filter.dispose();
             m.dispose();
@@ -502,7 +503,7 @@ export function setupMap(app) {
             }
         }
         /* the shadow map holds what was shown when it was drawn */
-        if (changed) shadowBox.H = 0;
+        if (changed) { shadowBox.H = 0; app.lampsStale(); }
         want.sort((a, b) => a[0] - b[0]);
         for (const [, t, lod] of want) {
             if (app.map.inflight >= LOADS) break;
@@ -525,11 +526,11 @@ export function setupMap(app) {
     }
 
     /* whether a tile drawn with its plants (level 0) is in view within the
-       distance their sway shows at (see WAVE) */
+       distance their sway shows at (see WIND_LEAN) */
     const swayFrustum = new THREE.Frustum(), swayBox = new THREE.Box3(), swayM = new THREE.Matrix4();
     function swayNear() {
         if (!(WAVE > 0)) return false;
-        const far = WAVE * renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+        const far = WIND_LEAN / 2 * renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
         swayFrustum.setFromProjectionMatrix(swayM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
         for (const t of app.map.tiles) {
             if (t.shown !== 0 || t.d > far) continue;

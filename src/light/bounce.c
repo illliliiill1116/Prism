@@ -97,10 +97,10 @@ static int entry_face(int a, int s) {
     return a == 0 ? (s > 0 ? FACE_WEST : FACE_EAST) : a == 1 ? (s > 0 ? FACE_DOWN : FACE_UP) : (s > 0 ? FACE_NORTH : FACE_SOUTH);
 }
 
-/* The bounced sun at p facing n, B[k] for the sun at bounce_sun[k] (a full
- * sun, as bake()'s out has it, before shade and tint). */
-void bounce(const float p[3], const float n[3], float B[BOUNCE_ANGLES][3]) {
-    memset(B, 0, sizeof(float) * BOUNCE_ANGLES * 3);
+/* Rays out from a face: where they start, its axes, how far they go. */
+typedef struct { float o[3], t[3], b[3], n[3]; int range, top; } gather_t;
+
+static void gather_from(gather_t *g, const float p[3], const float n[3], int range) {
     const float a[3] = { fabsf(n[0]) < 0.9f ? 1.0f : 0.0f, fabsf(n[0]) < 0.9f ? 0.0f : 1.0f, 0 };
     float t[3] = { a[1] * n[2] - a[2] * n[1], a[2] * n[0] - a[0] * n[2], a[0] * n[1] - a[1] * n[0] }, b[3];
     normalize3(t);
@@ -111,42 +111,87 @@ void bounce(const float p[3], const float n[3], float B[BOUNCE_ANGLES][3]) {
     /* the highest occluder in reach: a ray not going down is out past it */
     int top = -1;
     {
-        int bx0 = (int)floorf(o[0]) - BOUNCE_RANGE, bx1 = (int)floorf(o[0]) + BOUNCE_RANGE;
-        int bz0 = (int)floorf(o[2]) - BOUNCE_RANGE, bz1 = (int)floorf(o[2]) + BOUNCE_RANGE;
+        int bx0 = (int)floorf(o[0]) - range, bx1 = (int)floorf(o[0]) + range;
+        int bz0 = (int)floorf(o[2]) - range, bz1 = (int)floorf(o[2]) + range;
         bx0 = bx0 < 0 ? 0 : bx0; bz0 = bz0 < 0 ? 0 : bz0;
         bx1 = bx1 >= GW ? GW - 1 : bx1; bz1 = bz1 >= GW ? GW - 1 : bz1;
         for (int z = bz0 / HM_CELL; z <= bz1 / HM_CELL; z++)
             for (int x = bx0 / HM_CELL; x <= bx1 / HM_CELL; x++)
                 if (hm_top[z * HM_W + x] > top) top = hm_top[z * HM_W + x];
     }
+    for (int i = 0; i < 3; i++) { g->o[i] = o[i]; g->t[i] = t[i]; g->b[i] = b[i]; g->n[i] = n[i]; }
+    g->range = range;
+    g->top = top;
+}
+
+/* The voxel ray r meets and the face it enters by; -1 with none in range. */
+static int gather_hit(const gather_t *g, int r, int ip[3]) {
+    const float *o = g->o, *l = bounce_dirs[r];
+    float d[3];
+    for (int i = 0; i < 3; i++) d[i] = g->t[i] * l[0] + g->b[i] * l[1] + g->n[i] * l[2];
+    int step[3];
+    for (int i = 0; i < 3; i++) ip[i] = (int)floorf(o[i]);
+    float tmax[3], tdel[3];
+    for (int i = 0; i < 3; i++) {
+        if (d[i] > 1e-7f) { step[i] = 1; tdel[i] = 1 / d[i]; tmax[i] = (ip[i] + 1 - o[i]) / d[i]; }
+        else if (d[i] < -1e-7f) { step[i] = -1; tdel[i] = -1 / d[i]; tmax[i] = (o[i] - ip[i]) / -d[i]; }
+        else { step[i] = 0; tdel[i] = 1e30f; tmax[i] = 1e30f; }
+    }
+    for (;;) {
+        int ax = tmax[0] < tmax[1] ? (tmax[0] < tmax[2] ? 0 : 2) : (tmax[1] < tmax[2] ? 1 : 2);
+        if (tmax[ax] > g->range) return -1;
+        float tin = tmax[ax];
+        ip[ax] += step[ax];
+        tmax[ax] += tdel[ax];
+        if (ip[0] < 0 || ip[2] < 0 || ip[0] >= GW || ip[2] >= GW || ip[1] < 0 || ip[1] >= grid_h) return -1;
+        if (ip[1] > g->top && step[1] >= 0) return -1;
+        if (!occ_at(ip[0], ip[1], ip[2]) || occ_miss(ip[0], ip[1], ip[2], o, d, tin, fminf(fminf(tmax[0], tmax[1]), tmax[2]))) continue;
+        return entry_face(ax, step[ax]);
+    }
+}
+
+/* The bounced sun at p facing n, B[k] for the sun at bounce_sun[k] (a full
+ * sun, as bake()'s out has it, before shade and tint). */
+void bounce(const float p[3], const float n[3], float B[BOUNCE_ANGLES][3]) {
+    memset(B, 0, sizeof(float) * BOUNCE_ANGLES * 3);
+    gather_t g;
+    gather_from(&g, p, n, BOUNCE_RANGE);
     for (int r = 0; r < bounce_rays; r++) {
-        const float *l = bounce_dirs[r];
-        float d[3];
-        for (int i = 0; i < 3; i++) d[i] = t[i] * l[0] + b[i] * l[1] + n[i] * l[2];
-        int ip[3] = { (int)floorf(o[0]), (int)floorf(o[1]), (int)floorf(o[2]) }, step[3];
-        float tmax[3], tdel[3];
-        for (int i = 0; i < 3; i++) {
-            if (d[i] > 1e-7f) { step[i] = 1; tdel[i] = 1 / d[i]; tmax[i] = (ip[i] + 1 - o[i]) / d[i]; }
-            else if (d[i] < -1e-7f) { step[i] = -1; tdel[i] = -1 / d[i]; tmax[i] = (o[i] - ip[i]) / -d[i]; }
-            else { step[i] = 0; tdel[i] = 1e30f; tmax[i] = 1e30f; }
-        }
-        for (;;) {
-            int ax = tmax[0] < tmax[1] ? (tmax[0] < tmax[2] ? 0 : 2) : (tmax[1] < tmax[2] ? 1 : 2);
-            if (tmax[ax] > BOUNCE_RANGE) break;
-            float tin = tmax[ax];
-            ip[ax] += step[ax];
-            tmax[ax] += tdel[ax];
-            if (ip[0] < 0 || ip[2] < 0 || ip[0] >= GW || ip[2] >= GW || ip[1] < 0 || ip[1] >= grid_h) break;
-            if (ip[1] > top && step[1] >= 0) break;
-            if (!occ_at(ip[0], ip[1], ip[2]) || occ_miss(ip[0], ip[1], ip[2], o, d, tin, fminf(fminf(tmax[0], tmax[1]), tmax[2]))) continue;
-            float col[3];
-            uint8_t e[BOUNCE_ANGLES];
-            face_light_cached(ip[0], ip[1], ip[2], entry_face(ax, step[ax]), col, e);
-            for (int k = 0; k < BOUNCE_ANGLES; k++)
-                for (int c = 0; c < 3; c++) B[k][c] += col[c] * e[k];
-            break;
-        }
+        int ip[3], f = gather_hit(&g, r, ip);
+        if (f < 0) continue;
+        float col[3];
+        uint8_t e[BOUNCE_ANGLES];
+        face_light_cached(ip[0], ip[1], ip[2], f, col, e);
+        for (int k = 0; k < BOUNCE_ANGLES; k++)
+            for (int c = 0; c < 3; c++) B[k][c] += col[c] * e[k];
     }
     for (int k = 0; k < BOUNCE_ANGLES; k++)
         for (int c = 0; c < 3; c++) B[k][c] *= SUN_COL[c] * BOUNCE_GAIN / (255.0f * bounce_rays);
+}
+
+/* One bounce of lamp light at p facing n: how lit by lamps, 0..1, the faces
+ * it looks out on are, on average, one out of reach as unlit. A face's is
+ * kept by the thread, as the corners about it all look at the same ones. */
+#define LAMP_RAYS 24
+#define LAMP_RANGE 10
+#define LAMP_SLOTS 8192
+
+float lamp_bounce(const float p[3], const float n[3]) {
+    static _Thread_local struct { size_t key; uint32_t epoch; float v; } seen[LAMP_SLOTS];
+    gather_t g;
+    float sum = 0;
+    int of = 0;
+    gather_from(&g, p, n, LAMP_RANGE);
+    for (int r = 0; r < bounce_rays; r += BOUNCE_RAYS / LAMP_RAYS, of++) {
+        int ip[3], f = gather_hit(&g, r, ip);
+        if (f < 0) continue;
+        size_t key = gidx(ip[0], ip[1], ip[2]) * 6 + (size_t)f, h = (key * 0x9e3779b1u >> 8) % LAMP_SLOTS;
+        if (seen[h].epoch != lamp_epoch || seen[h].key != key) {
+            seen[h].key = key;
+            seen[h].epoch = lamp_epoch;
+            seen[h].v = lamps_on_face(ip[0], ip[1], ip[2], f);
+        }
+        sum += seen[h].v;
+    }
+    return sum / of;
 }

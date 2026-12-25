@@ -238,6 +238,7 @@ extern uint8_t *blkl;
 typedef struct { uint16_t x, y, z; uint8_t e; } emitter_t;
 extern emitter_t *emv;
 extern uint32_t *emc; /* EMIT_CW * EMIT_CW * EMIT_CH + 1 */
+extern uint32_t lamp_epoch; /* goes up as they change */
 
 /* A voxel below cave_y that no sky light reaches; not under mesh_y0,
  * which is cut away (window_clear_outside, --clip), so open. */
@@ -402,6 +403,8 @@ typedef struct {
 
 extern fcache_t *fcache;
 void bounce(const float p[3], const float n[3], float B[BOUNCE_ANGLES][3]);
+float lamp_bounce(const float p[3], const float n[3]);
+float lamps_on_face(int x, int y, int z, int f);
 
 /* ---- mesh/mesh.c ---- */
 

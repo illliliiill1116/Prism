@@ -122,6 +122,7 @@ uint8_t *blkl;
 emitter_t *emv;
 
 uint32_t *emc;
+uint32_t lamp_epoch;
 
 int parse_chunk(const mca_region_t *r, int lx, int lz, nbt_pool_t *pool, nbt_tag_t **root) {
     mca_chunk_loc_t loc;
@@ -332,6 +333,7 @@ long propagate_block(void) {
     emv = NULL;
     const size_t ncell = (size_t)EMIT_CW * EMIT_CW * EMIT_CH;
     free(emc);
+    lamp_epoch++;
     emc = calloc(ncell + 1, sizeof *emc);
     if (!emc) { fprintf(stderr, "oom\n"); exit(1); }
     for (size_t i = 0; i < nvox; i++) {

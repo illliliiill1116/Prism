@@ -410,6 +410,16 @@ static void mesh_far_plant(worker_t *w, int gx, int gy, int gz, const state_t *s
     }
 }
 
+/* A model's coordinate v (16ths) in blocks. One just off its cell's side is
+ * kept a step of the tiles' positions (POS_Q) off it: iron bars' ends are
+ * 0.001 above what they stand on, glow lichen 0.1 off its wall, and rounded
+ * they were in its very plane and flickered with it as the camera moved. */
+static float off_side(double v) {
+    const double step = 16 / POS_Q, side = v < 8 ? 0 : 16, d = v - side;
+    if (fabs(d) > 1e-4 && fabs(d) < step) v = side + (d < 0 ? -step : step);
+    return (float)(v / 16);
+}
+
 static void mesh_block_inner(worker_t *w, int gx, int gy, int gz, uint16_t id) {
     const state_t *st = &states[id];
     if (st->air) return;
@@ -450,8 +460,8 @@ static void mesh_block_inner(worker_t *w, int gx, int gy, int gz, uint16_t id) {
     const canvas_t *own = st->be_tex ? be_texture(gx, gy, gz) : NULL;
     for (uint32_t ei = 0; ei < st->shape->element_count; ei++) {
         const blockmodel_element_t *e = &st->shape->elements[ei];
-        float box[6] = { (float)(e->x0 / 16), (float)(e->y0 / 16), (float)(e->z0 / 16),
-                         (float)(e->x1 / 16), (float)(e->y1 / 16), (float)(e->z1 / 16) };
+        float box[6] = { off_side(e->x0), off_side(e->y0), off_side(e->z0),
+                         off_side(e->x1), off_side(e->y1), off_side(e->z1) };
         for (int f = 0; f < FACE_COUNT; f++) {
             const blockmodel_shape_face_t *fc = &e->faces[f];
             if (!fc->texture) continue;

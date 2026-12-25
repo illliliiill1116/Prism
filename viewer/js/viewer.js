@@ -28,6 +28,7 @@ import { setupDiag, setupBench } from "./diag.js";
 import { setupSun } from "./sun.js";
 import { setupAir } from "./air.js";
 import { setupSky } from "./sky.js";
+import { setupLamps } from "./lamps.js";
 import { setupShadows } from "./shadows.js";
 import { setupMaterials } from "./materials.js";
 import { setupEffects } from "./effects.js";
@@ -175,6 +176,7 @@ export function createViewer(container, options = {}) {
     app.placeSun(app.sunDeg);
     app.fitFog();
     setupShadows(app);
+    setupLamps(app);
     setupMaterials(app);
     setupEffects(app);
     setupFrame(app);

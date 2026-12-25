@@ -17,7 +17,8 @@
  * turns the map off. The map is laid on the ground (an oblique projection,
  * so its texels stay put as the sun moves), and while the sun moves two
  * maps a SUN_STEP apart are blended rather than one redrawn every frame,
- * which made the hard edges shimmer.
+ * which made the hard edges shimmer. While it is still, the second one holds
+ * finer maps of what is about the eye, which take all blockers (CAS_R).
  */
 import * as THREE from "three";
 
@@ -26,7 +27,8 @@ export function setupShadows(app) {
     /* ---- near sun shadows ----
      * The bake leaves out blockers that start within NEAR0..NEAR1 blocks along
      * the sun ray; this map puts them back, hard edged, and catches what the
-     * voxel bake cannot see at all (grass, flowers, fences). It holds what
+     * voxel bake cannot see at all (grass, flowers, fences). Up close (LIVE1)
+     * the maps do without the bake, see casBox. It holds what
      * faces the sun - the distance at which the ray leaves the topmost blocker,
      * as baked - and both sides of cut-out geometry. (Back faces would leave a
      * hole under every block standing on the ground, whose bottom face is
@@ -40,6 +42,7 @@ export function setupShadows(app) {
      * smooth the texel steps. */
     const SHADOW_SIZE = 4096, NEAR0 = 4.0, NEAR1 = 6.0, SHADOW_RANGE = 2000;
     const PENUMBRA = 0.012, PLANT_CAST = 0.5, THIN_NEAR0 = 8.0, THIN_NEAR1 = 12.0;
+    const CAS_R = [7, 20, 56, 160], CAS_SIZE = SHADOW_SIZE / 2, LIVE0 = 110, LIVE1 = 150; /* see casBox */
     const PLANT_BIAS = 0.15; /* blocks: see nearShadowIn */
     const shadowOn = q.get("shadow") !== "0";
     function depthRT(size = SHADOW_SIZE) {
@@ -95,7 +98,11 @@ export function setupShadows(app) {
         tShadow2: { value: shadowSlots[0].rts[0].depthTexture }, tPlant2: { value: shadowSlots[0].rts[1].depthTexture },
         tWater: { value: shadowSlots[0].rts[2].depthTexture },
         uShadowMat2: { value: new THREE.Matrix4() }, uShadowMix: { value: 0 },
-        uShadowTexel: { value: 1 }, uSun: { value: SUN_DIR },
+        uShadowTexel: { value: 1 }, uCasOn: { value: 0 }, /* 1: the second maps are the four cascades, else the sun's next step */
+        /* from the point less the eye's place, which a float holds finely far out too: the cascades', and the slots' */
+        uCasMat: { value: CAS_R.map(() => new THREE.Matrix4()) }, uCasTexel: { value: CAS_R.map(() => 1) },
+        uLiveMat: { value: new THREE.Matrix4() }, uLiveMat2: { value: new THREE.Matrix4() },
+        uSun: { value: SUN_DIR },
         tGlass: { value: shadowSlots[0].rts[3].texture }, tGlass2: { value: shadowSlots[0].rts[3].texture },
         uGlassOn: { value: 0 }, /* 1: the maps have glass in them */
     };
@@ -106,6 +113,69 @@ export function setupShadows(app) {
      * more every frame. */
     const SHADOW_SLACK = 1.3;
     const shadowBox = { x: 0, y: 0, H: 0 }; /* light-space centre, half size; H 0 = none */
+    /* Up to LIVE1 blocks from the eye the maps alone say what the sun reaches,
+     * however far off what is in its way; the bake's windows, one value a
+     * corner, take over from LIVE0 on. (With near blockers from the map and
+     * far ones from the bake a post's shadow broke off four blocks out.) For
+     * that the second slot, while the sun is still, holds four maps in one, a
+     * quarter each, of what is within CAS_R[i] of the eye: each some pixels'
+     * size at its distance. */
+    const casBox = CAS_R.map((_, i) => ({ x: 0, y: 0, H: 0, i, mat: null, deg: NaN }));
+    /* A small texture beside the maps, for looks that save many in them: along its foot the flames' (lamps.js),
+     * from CELL_Y up for each cascade the farthest depth within a penumbra's reach of each CELL texels. What
+     * lies behind that is hidden whichever way one looks: under a roof, most of what is on screen. One texture
+     * for both, as the materials use all of the 16 a shader is sure to have. CELL_W, CELL_Y: room for lamps.js's. */
+    const CELL = 16, CELLS = CAS_SIZE / CELL, CELL_W = 1728, CELL_Y = 1920, PEN_MAX = 0.6;
+    const cellRT = (w, h) => Object.assign(new THREE.WebGLRenderTarget(shadowOn ? w : 1, shadowOn ? h : 1,
+        { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false }), { scissorTest: true });
+    const cells = cellRT(CELL_W, CELL_Y + 2 * CELLS), cellTmp = [cellRT(CELLS, CELLS), cellRT(CELLS, CELLS)];
+    shadowU.tCells = { value: cells.texture };
+    const flatScene = new THREE.Scene(), flatCam = new THREE.Camera(), flatQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+    flatQuad.frustumCulled = false;
+    flatScene.add(flatQuad);
+    /* a pass over the part x, y, w, h of a target */
+    function drawFlat(mat, to, x, y, w, h) {
+        flatQuad.material = mat;
+        to.viewport.set(x, y, w, h); to.scissor.copy(to.viewport);
+        renderer.setRenderTarget(to);
+        renderer.render(flatScene, flatCam);
+    }
+    const flatMat = (uniforms, fragmentShader) => new THREE.ShaderMaterial({ uniforms, fragmentShader, depthTest: false, depthWrite: false,
+        vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }" });
+    /* 24 bits, rounded up */
+    const PACK = `vec4 pack(float z) { float v = min(ceil(z * 16777215.0), 16777215.0), a = floor(v / 65536.0), b = floor((v - a * 65536.0) / 256.0); return vec4(a, b, v - a * 65536.0 - b * 256.0, 255.0) / 255.0; }
+float unpack(vec3 c) { c = floor(c * 255.0 + 0.5); return (c.x * 65536.0 + c.y * 256.0 + c.z) / 16777215.0; }`;
+    const farU = { t: { value: null }, uAt: { value: new THREE.Vector2() }, uStep: { value: new THREE.Vector2() }, uReach: { value: 1 } };
+    const farMat = flatMat(farU, `uniform highp sampler2D t;
+uniform vec2 uAt;
+${PACK}
+void main() {
+	ivec2 c = ivec2(gl_FragCoord.xy) * ${CELL} + ivec2(uAt);
+	float z = 0.0;
+	for (int y = 0; y < ${CELL}; y++) for (int x = 0; x < ${CELL}; x++) z = max(z, texelFetch(t, c + ivec2(x, y), 0).r);
+	gl_FragColor = pack(z);
+}`);
+    const reachMat = flatMat(farU, `uniform highp sampler2D t;
+uniform vec2 uAt, uStep;
+uniform int uReach;
+${PACK}
+void main() {
+	ivec2 c = ivec2(gl_FragCoord.xy - uAt);
+	float z = 0.0;
+	for (int i = -uReach; i <= uReach; i++) z = max(z, unpack(texelFetch(t, clamp(c + i * ivec2(uStep), 0, ${CELLS - 1}), 0).rgb));
+	gl_FragColor = pack(z);
+}`);
+    function drawFar(rt, b) {
+        const x = b.i & 1, y = b.i >> 1;
+        farU.t.value = rt.depthTexture;
+        farU.uAt.value.set(x * CAS_SIZE, y * CAS_SIZE);
+        drawFlat(farMat, cellTmp[0], 0, 0, CELLS, CELLS);
+        farU.uReach.value = Math.ceil(PEN_MAX / (2 * b.H / CAS_SIZE) / CELL) + 1;
+        farU.t.value = cellTmp[0].texture; farU.uAt.value.set(0, 0); farU.uStep.value.set(1, 0);
+        drawFlat(reachMat, cellTmp[1], 0, 0, CELLS, CELLS);
+        farU.t.value = cellTmp[1].texture; farU.uAt.value.set(x * CELLS, CELL_Y + y * CELLS); farU.uStep.value.set(0, 1);
+        drawFlat(reachMat, cells, x * CELLS, CELL_Y + y * CELLS, CELLS, CELLS);
+    }
     aimLight();
     const stats = { draws: 0, shadows: 0 };
     /* the eye's shade, eased: two 1x1 targets in turn, each frame's from the last's */
@@ -181,6 +251,7 @@ export function setupShadows(app) {
             Object.assign(b, { x: c.x, y: c.y, H });
             shadowU.uShadowTexel.value = texel;
             for (const sl of shadowSlots) if (sl) sl.deg = NaN;
+            for (const c of casBox) c.H = 0;
         }
         /* the sun's arc at the steps either side while it moves, else where it is */
         const d0 = app.sunMoving ? Math.floor(app.lightDeg / SUN_STEP) * SUN_STEP : app.lightDeg;
@@ -191,23 +262,62 @@ export function setupShadows(app) {
             let k = shadowSlots.findIndex(sl => sl && !got.includes(sl));
             if (k < 0) { k = shadowSlots.indexOf(null); shadowSlots[k] = { rts: slotRTs(), deg: NaN }; }
             got[i] = shadowSlots[k];
-            drawShadowMap(got[i], want[i]);
+            drawShadowMap(got[i], want[i], b);
         }
+        const cas = got[1] ? null : cascades(got[0], want[0]);
         shadowU.tShadow.value = got[0].rts[0].depthTexture;
         shadowU.tThin.value = got[0].rts[0].texture;
         shadowU.tPlant.value = got[0].rts[1].depthTexture;
         shadowU.tWater.value = got[0].rts[2].depthTexture;
         shadowU.tGlass.value = got[0].rts[3].texture;
         shadowU.uShadowMat.value.copy(got[0].mat);
-        const g2 = got[1] || got[0];
+        const g2 = got[1] || cas || got[0];
         shadowU.tShadow2.value = g2.rts[0].depthTexture;
         shadowU.tThin2.value = g2.rts[0].texture;
         shadowU.tPlant2.value = g2.rts[1].depthTexture;
         shadowU.tGlass2.value = g2.rts[3].texture;
-        shadowU.uGlassOn.value = got[0].glass || g2.glass ? 1 : 0;
-        shadowU.uShadowMat2.value.copy(g2.mat);
+        shadowU.uGlassOn.value = got[0].glass || (got[1] && got[1].glass) ? 1 : 0;
+        shadowU.uCasOn.value = cas ? 1 : 0;
+        if (got[1]) shadowU.uShadowMat2.value.copy(g2.mat);
+        liveMats(got);
         shadowU.uShadowMix.value = got[1] ? (app.lightDeg - d0) / SUN_STEP : 0;
         if (RAYS > 0) { renderRayMaps(d0, want); renderEyeShade(); }
+    }
+    const toEye = new THREE.Matrix4();
+    function liveMats(got) {
+        toEye.makeTranslation(camera.position.x, camera.position.y, camera.position.z);
+        shadowU.uLiveMat.value.multiplyMatrices(got[0].mat, toEye);
+        shadowU.uLiveMat2.value.multiplyMatrices((got[1] || got[0]).mat, toEye);
+        for (const b of casBox) if (b.mat) shadowU.uCasMat.value[b.i].multiplyMatrices(b.mat, toEye);
+    }
+    /* The slot that `first` leaves free, with the cascades for the sun at deg:
+     * each over the part of the view within its reach of the eye, drawn anew
+     * when that leaves it (or the slot was needed for the moving sun). */
+    function cascades(first, deg) {
+        let k = shadowSlots.findIndex(sl => sl !== first);
+        if (!shadowSlots[k]) shadowSlots[k] = { rts: slotRTs(), deg: NaN };
+        const sl = shadowSlots[k];
+        const p = new THREE.Vector3(), dir = new THREE.Vector3(), uv = new THREE.Vector3();
+        for (const b of casBox) {
+            const R = CAS_R[b.i], lo = new THREE.Vector3(Infinity, Infinity, 0), hi = new THREE.Vector3(-Infinity, -Infinity, 0);
+            for (const [x, y] of [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, 0], []]) {
+                p.copy(camera.position);
+                if (x !== undefined) p.addScaledVector(dir.set(x, y, 0.5).unproject(camera).sub(camera.position).normalize(), R);
+                lightUV(p, uv);
+                lo.min(uv); hi.max(uv);
+            }
+            /* a low sun spreads heights far over the ground: no wider than this, the next one has the rest */
+            const need = Math.min(Math.max(hi.x - lo.x, hi.y - lo.y) / 2, 1.4 * R), x = (lo.x + hi.x) / 2, y = (lo.y + hi.y) / 2;
+            if (sl.cas === deg && b.H && Math.abs(x - b.x) + need <= b.H && Math.abs(y - b.y) + need <= b.H && b.H <= need * 2) continue;
+            /* in steps, so that turning about mostly gives the same texels again */
+            const H = R * Math.pow(2, Math.ceil(Math.log2(need * 1.2 / R) * 4) / 4), texel = 2 * H / CAS_SIZE;
+            const ox = sunShear.x * shadowY0, oy = sunShear.y * shadowY0;
+            Object.assign(b, { x: Math.round((x - ox) / texel) * texel + ox, y: Math.round((y - oy) / texel) * texel + oy, H });
+            shadowU.uCasTexel.value[b.i] = texel;
+            drawShadowMap(sl, deg, b, b.i);
+        }
+        sl.cas = deg;
+        return sl;
     }
     /* The shafts' own maps (see lightShafts): not the view's, which is fitted
      * to what the view looks at and leaves the air around the eye out of it
@@ -276,13 +386,13 @@ export function setupShadows(app) {
         rayU.uRayRange.value = SHADOW_RANGE;
         rayU.uRayOn.value = 1;
     }
-    /* The map pair in slot sl for the sun at deg, over shadowBox:
+    /* The map pair in slot sl for the sun at deg, over box b (cas: into that quarter, and no water's or glass's):
      * u = x - (y - y0) kx, v = z - (y - y0) kz around its centre, depth from
      * SHADOW_RANGE / 2 before the target along the ray. */
-    function drawShadowMap(sl, deg) {
+    function drawShadowMap(sl, deg, b, cas = -1) {
         stats.shadows++;
         const S = sunAt(deg, new THREE.Vector3()), k = shearOf(S, new THREE.Vector2());
-        const b = shadowBox, H = b.H, R = SHADOW_RANGE;
+        const H = b.H, R = SHADOW_RANGE;
         const dz = controls.target.dot(S) + R / 2;
         const M = new THREE.Matrix4().set(
             1 / H, -k.x / H, 0, (k.x * shadowY0 - b.x) / H,
@@ -294,8 +404,7 @@ export function setupShadows(app) {
         if (M.determinant() > 0) for (const i of [1, 5, 9, 13]) M.elements[i] = -M.elements[i];
         lightCam.projectionMatrix.copy(M);
         lightCam.projectionMatrixInverse.copy(M).invert();
-        sl.mat = M;
-        sl.deg = deg;
+        if (cas < 0) { sl.mat = M; sl.deg = deg; sl.cas = NaN; } else { b.mat = M; sl.deg = NaN; }
         const fog = scene.fog;
         scene.fog = null; sky.visible = false;
         for (const [o] of shadowMeshes) { o.userData.mat = o.material; o.userData.vis = o.visible; }
@@ -305,7 +414,11 @@ export function setupShadows(app) {
         sl.glass = false;
         for (const [o, dm] of shadowMeshes) if (o.userData.vis && dm[3]) sl.glass = glassOn;
         for (const [i, rt] of sl.rts.entries()) {
-            if (i === 3 && !sl.glass) continue;
+            if (cas >= 0 ? i > 1 : i === 3 && !sl.glass) continue;
+            if (i < 2) {
+                const n = cas < 0 ? SHADOW_SIZE : CAS_SIZE, at = [cas < 0 ? 0 : (cas & 1) * n, cas < 0 ? 0 : (cas >> 1) * n, n, n];
+                rt.viewport.set(...at); rt.scissor.set(...at); rt.scissorTest = cas >= 0;
+            }
             for (const [o, dm] of shadowMeshes) { o.visible = o.userData.vis && !!dm[i]; if (dm[i]) o.material = dm[i]; }
             renderer.setRenderTarget(rt);
             renderer.render(scene, lightCam);
@@ -313,8 +426,9 @@ export function setupShadows(app) {
         renderer.setRenderTarget(null);
         for (const [o] of shadowMeshes) { o.material = o.userData.mat; o.visible = o.userData.vis; }
         scene.fog = fog; sky.visible = true;
+        if (cas >= 0) { drawFar(sl.rts[0], b); renderer.setRenderTarget(null); }
     }
 
-    Object.assign(app, { NEAR0, NEAR1, PENUMBRA, PLANT_BIAS, PLANT_CAST, SHADOW_RANGE, SHADOW_SIZE, THIN_NEAR0, THIN_NEAR1,
+    Object.assign(app, { CELLS, CELL_Y, PEN_MAX, cells, drawFlat, flatMat, CAS_SIZE, LIVE0, LIVE1, NEAR0, NEAR1, PENUMBRA, PLANT_BIAS, PLANT_CAST, SHADOW_RANGE, SHADOW_SIZE, THIN_NEAR0, THIN_NEAR1,
                        aimLight, eyeShade, renderShadow, shadowBox, shadowMeshes, shadowOn, shadowU, stats });
 }

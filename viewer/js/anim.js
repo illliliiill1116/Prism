@@ -30,6 +30,8 @@ export function setupAnim(app) {
         { flame: -1, puffs: 12, life: 5.5, rise: 4.5, puff: 0.32, big: 1 },      /* campfire */
         { flame: -1, puffs: 22, life: 13, rise: 19, puff: 0.5, big: 1 },        /* campfire on hay */
         { flame: -1, puffs: 3, life: 2.2, rise: 1.6, puff: 0.2 },               /* fire */
+        /* lanterns: nothing rises, and their light is steady; they cast shadows (lamps.js) */
+        { flame: -1, puffs: 0 }, { flame: -1, puffs: 0 },
     ];
     const FLAMES_EACH = 2; /* flames a point, in turn: one is young while the other goes out */
 
@@ -38,7 +40,7 @@ export function setupAnim(app) {
         const res = await fetch(url);
         if (!res.ok) throw new Error(`${url}: ${res.status}`);
         const file = await res.arrayBuffer(), head = new DataView(file);
-        if (head.getUint32(0, true) !== 0x4D4E4150 || head.getUint32(4, true) !== 1) throw new Error(`${url}: not an anim.bin this viewer reads`);
+        if (head.getUint32(0, true) !== 0x4D4E4150 || ![1, 2].includes(head.getUint32(4, true))) throw new Error(`${url}: not an anim.bin this viewer reads`);
         const s = new Blob([new Uint8Array(file, 8)]).stream().pipeThrough(new DecompressionStream("deflate"));
         const buf = await new Response(s).arrayBuffer(), dv = new DataView(buf);
         let at = 0;
@@ -279,7 +281,7 @@ void main() {
     const wave1 = t => { const i = Math.floor(t), f = t - i, h = n => { const s = Math.sin(n * 127.1) * 43758.5453; return 2 * (s - Math.floor(s)) - 1; };
                          return h(i) + (h(i + 1) - h(i)) * f * f * (3 - 2 * f); };
     const waver = (t, seed) => 0.7 * wave1(t * 0.8 + seed * 17.3) + 0.3 * wave1(t * 2.0 + seed * 5.1);
-    let lights = [];
+    let lights = [], lamps = [];
     const lightsAt = new THREE.Vector3(Infinity, 0, 0);
     let lightsOf = "";
     /* the nearest flames, looked up again when the eye has moved */
@@ -298,7 +300,8 @@ void main() {
             }
         }
         near.sort((a, b) => a.d - b.d);
-        lights = near.slice(0, FLAMES + 1);
+        lights = near.filter(l => l.kind < WAVER.length).slice(0, FLAMES + 1);
+        lamps = near.slice(0, app.LAMPS + 1);
     }
     /* faded out towards the first one left out, so none comes or goes at once */
     const edge = (list, n, l) => { const f = list.length > n ? Math.max(list[n].d, 1) : LIGHTS_FAR; return Math.min(1, Math.max(0, (1 - l.d / f) * 4)); };
@@ -363,5 +366,6 @@ void main() {
         }
         return moving;
     }
+    app.drawLamps = () => app.renderLamps(app.map ? lamps : []);
     Object.assign(app, { animRegion, dropAnim, updateAnim });
 }

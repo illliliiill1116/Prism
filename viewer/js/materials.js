@@ -25,7 +25,7 @@ import * as THREE from "three";
 import { CANOPY_A, LIGHT } from "./tile.js";
 
 export function setupMaterials(app) {
-    const { BLOCK_DAY, MSAA, NEAR0, NEAR1, PENUMBRA, PLANT_BIAS, PLANT_CAST, SHADOW_RANGE, SHADOW_SIZE, SUN_DIR, SUN_REF,
+    const { BLOCK_DAY, CAS_SIZE, LIVE0, LIVE1, MSAA, NEAR0, NEAR1, PENUMBRA, PLANT_BIAS, PLANT_CAST, SHADOW_RANGE, SHADOW_SIZE, SUN_DIR, SUN_REF,
             SUN_TILT, THIN_NEAR0, THIN_NEAR1, camera, patchFog, q, rayU, shadowU, skyU, sunU, zoomK } = app;
     const AMB_LIFT = 0.6;
     /* light plus the shade lift: weighted by dark / light, which is 1 in full
@@ -99,23 +99,75 @@ export function setupMaterials(app) {
        foot (PLANT_BASE), so a tuft goes from shade at the ground to a lit,
        gold-green tip. */
     const PLANT_SSS = 0.35;
-    /* Wind: plants sway, their tips WAVE blocks at most (?wave=, 0 = still),
-       in two waves of their own phase per spot under slow gusts that roll
-       across the land. Their shadows in the map stand still. While a tile
-       with plants is in view near enough that a block-high plant's tip moves
-       a pixel or more (swayNear), frames keep coming, WAVE_FPS a second;
-       farther off, the whole scene was redrawn for motion under a pixel. */
+    /* Wind. It comes in slow swells, one after another, like the sea's: crests
+       GUST_L blocks apart cross the land downwind (WIND) at GUST_V blocks a
+       second, their fronts bent and some stronger than others (gustAt, 0..1).
+       What stands out in it (plantSway's mark) leans over downwind, its tip
+       by up to WIND_LEAN of its height, and slowly rights itself behind the
+       crest; the bent blades catch more light, which is what one sees of
+       wind over grass from afar. Leaves stir in the same swells.
+       Plants in caves, houses and water sway about where they stand, their
+       tips WAVE blocks at most. ?wave= scales both (0 = still). Their shadows
+       in the map stand still. While a tile with plants is in view near enough
+       that a tip moves a few pixels (swayNear), frames keep coming, WAVE_FPS
+       a second; farther off, the whole scene was redrawn for motion under a
+       pixel. */
     const WAVE = q.has("wave") ? Number(q.get("wave")) : 0.09, WAVE_FPS = 30;
+    const WIND_LEAN = 2.7 * WAVE, GUST_V = 2.3, GUST_L = 24;
+    const LEAF_SWAY = [60, 110]; /* blocks off, where leaves come to rest: under a pixel beyond */
     const WAVE_GLSL = `uniform float uTime;
+varying vec3 vBend; /* a plant's lean a block up, and blocks up it: see bendUv */
+float gGust = 0.0, gLeaf = 0.0; /* for windLight */
+float wHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float wNoise(vec2 p) {
+	vec2 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(wHash(i), wHash(i + vec2(1.0, 0.0)), f.x), mix(wHash(i + vec2(0.0, 1.0)), wHash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+const vec2 WIND = vec2(0.8, 0.6);
+float gustAt(vec2 p) {
+	float along = dot(p, WIND) - uTime * ${GUST_V.toFixed(1)}, across = dot(p, vec2(-WIND.y, WIND.x));
+	along += 16.0 * (wNoise(vec2(along / 60.0, across / 34.0)) - 0.5) + 5.0 * (wNoise(vec2(along / 22.0, across / 13.0) + 7.3) - 0.5);
+	float crest = 0.5 + 0.5 * cos(along * ${(2 * Math.PI / GUST_L).toFixed(5)});
+	float spell = wNoise(vec2(along / 40.0, across / 50.0) + 31.7);
+	return crest * (0.55 + 0.45 * smoothstep(0.2, 0.7, spell));
+}
+/* Leaves, and the vines on them (b 1), by where they are and nothing else:
+   blocks that touch share their corners, and must move as one or a crack opens */
+vec3 leafSway(vec3 p) {
+	float near = 1.0 - smoothstep(${LEAF_SWAY[0]}.0, ${LEAF_SWAY[1]}.0, distance(p, cameraPosition));
+	if (near <= 0.0) return vec3(0.0);
+	float g = gustAt(p.xz), t = uTime;
+	float a = sin(t * 0.8 + dot(p, vec3(0.83, 0.61, 0.47))), b = sin(t * 0.6 + dot(p, vec3(-0.52, 0.74, 0.91)));
+	gLeaf = near * (g - 0.35);
+	vec2 o = WIND * (0.8 * g + 0.45 * a * (0.5 + 0.5 * g)) + vec2(-WIND.y, WIND.x) * 0.35 * b;
+	return vec3(o.x, 0.2 * b, o.y) * near * ${WAVE.toFixed(3)};
+}
 vec3 sway() {
-	float w = blk.a * 255.0 / 128.0; /* blocks up the plant */
-	if (w <= 0.0) return vec3(0.0);
+	vBend = vec3(0.0);
+	float b = floor(blk.a * 255.0 + 0.5), w = floor(b * 0.5) / 64.0; /* blocks up the plant */
+	bool leaf = abs(sun.a - ${LEAF_A.toFixed(4)}) < 0.02;
+	if (w <= 0.0 && b < 0.5 && !leaf) return vec3(0.0);
 	vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
-	float gust = 0.55 + 0.45 * sin(uTime * 0.6 - dot(p.xz, vec2(0.045, 0.03)));
-	float a = sin(uTime * 1.9 + dot(p.xz, vec2(0.61, 0.43))) + 0.4 * sin(uTime * 3.3 + dot(p.xz, vec2(-0.37, 0.83)));
-	vec2 o = vec2(0.8, 0.6) * (a * gust + 0.5 * gust) * ${WAVE.toFixed(3)} * w;
-	return vec3(o.x, -0.15 * abs(a) * gust * ${WAVE.toFixed(3)} * w, o.y) / length(modelMatrix[0].xyz);
-}`;
+	if (leaf || w <= 0.0) return leafSway(p) / length(modelMatrix[0].xyz);
+	float ph = dot(p.xz, vec2(0.61, 0.43)), qh = dot(p.xz, vec2(-0.37, 0.83));
+	float a = sin(uTime * 1.35 + ph) + 0.4 * sin(uTime * 2.35 + qh);
+	float scale = 1.0 / length(modelMatrix[0].xyz);
+	if (mod(b, 2.0) < 0.5) {
+		vec2 o = WIND * (a * 0.6 + 0.3) * ${WAVE.toFixed(3)} * w;
+		return vec3(o.x, -0.1 * abs(a) * ${WAVE.toFixed(3)} * w, o.y) * scale;
+	}
+	vBend.z = w;
+	gGust = gustAt(p.xz + WIND * 1.5 * w); /* the tip follows */
+	float soft = 0.55 + 0.9 * wNoise(p.xz * 0.8 + 3.1); /* no two plants bend alike */
+	/* a slight tremble on the crest */
+	float shake = 0.05 * gGust * sin(uTime * 1.85 + ph * 3.1);
+	float lean = ${WIND_LEAN.toFixed(3)} * (0.12 + 0.88 * gGust + shake + 0.04 * sin(uTime * 0.65 + ph)) * soft * (0.7 + 0.3 * min(w, 1.0));
+	vec2 o = (WIND + vec2(-WIND.y, WIND.x) * (0.15 * sin(uTime * 0.5 + qh))) * lean * w;
+	vBend.xy = o / max(w, 1.0);
+	return vec3(o.x, -0.5 * lean * lean * w, o.y) * scale;
+}
+float windLight() { return 1.0 + 0.12 * gLeaf + 0.34 * (gGust - 0.35) * step(0.5, mod(floor(blk.a * 255.0 + 0.5), 2.0)) * min(floor(blk.a * 127.5 + 0.25) / 48.0, 1.0); }`;
     const waveU = { uTime: { value: 0 } };
     /* Ripples: the water's top tilted by wind waves. WAVES of them, from the
        wind's way as the plants' and spread about it, are summed each frame
@@ -285,31 +337,55 @@ attribute float bb;
 uniform float uSunT;
 uniform vec3 uSunGain, uSkyCol;
 uniform float uBlkGain;
-${WAVE > 0 ? WAVE_GLSL : "vec3 sway() { return vec3(0.0); }"}
-centroid varying vec3 vSunAdd;
+${WAVE > 0 ? WAVE_GLSL : "vec3 sway() { return vec3(0.0); }\nfloat windLight() { return 1.0; }"}
+centroid varying vec3 vSunAdd, vSunFull, vLampAdd;
 varying vec3 vWPos, vEye;
-varying float vPlant, vLeaf, vLamp;
+varying float vPlant, vLeaf, vLamp, vLampBaked; /* the lamplight's share; how much of it is baked here */
 ${SUN_WIN_GLSL}`;
     /* Daylight drowns lamps out (uBlkGain), but only where there is some: in
      * a dim hall at noon, or at night, the walls within a few blocks of a
      * fire get its light at POOL, day or night. Without, the wall behind a
-     * campfire looked as it did with no fire. */
+     * campfire looked as it did with no fire, and the sides of things turned
+     * from a room's lamps were darker by day than at night. */
     const POOL = 1.2;
     const SUN_VERT_MAIN = `{
 	vec3 sky = max(vColor.rgb - ${BLOCK_DAY.toFixed(2)} * blk.rgb, 0.0) * uSkyCol;
-	vSunAdd = sun.rgb * sunWindows(sunwin) * uSunGain;
+	vSunFull = sun.rgb * uSunGain;
+	vSunAdd = vSunFull * sunWindows(sunwin);
 	vec3 day = sky + vSunAdd;
-	float pool = smoothstep(0.18, 0.5, max(blk.r, max(blk.g, blk.b))) * (1.0 - smoothstep(0.12, 0.42, max(day.r, max(day.g, day.b))));
+	float pool = smoothstep(0.12, 0.42, max(blk.r, max(blk.g, blk.b))) * (1.0 - smoothstep(0.12, 0.42, max(day.r, max(day.g, day.b))));
 	vec3 lamp = blk.rgb * mix(uBlkGain, ${POOL.toFixed(2)}, pool);
+	vLampAdd = lamp;
+	vLampBaked = max(blk.r, max(blk.g, blk.b));
 	vColor.rgb = sky + lamp;${BOUNCE_GLSL}
 	vec3 all = vColor.rgb + vSunAdd;
 	vLamp = max(lamp.r, max(lamp.g, lamp.b)) / max(max(all.r, max(all.g, all.b)), 1e-3);
+	{ float wl = windLight(); vColor.rgb *= wl; vSunAdd *= wl; vSunFull *= wl; vLampAdd *= wl; }
 	vPlant = 1.0 - sun.a;
 	vLeaf = step(abs(sun.a - ${LEAF_A.toFixed(4)}), 0.02);
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
 	vEye = vWPos - cameraPosition;
 }`;
-    const SUN_FRAG = `centroid varying vec3 vSunAdd;
+    /* A leaning plant's quad is a straight slant, a board pushed over. Its
+       texture is read a little to the side, as far as takes the slant back to
+       a curve: upright at the foot, bending more the higher up, the second
+       block of a tall one going on from there. Under a texel or so; the
+       atlas's cells have room about them. */
+    const BEND_GLSL = WAVE > 0 ? `varying vec3 vBend;
+vec2 bendUv() {
+	if (vPlant < 0.5 || vBend.z <= 0.0 || dot(vBend.xy, vBend.xy) < 1e-5) return vec2(0.0);
+	vec3 X = dFdx(vEye), Y = dFdy(vEye), n = cross(X, Y);
+	vec2 t = vec2(n.z, -n.x); /* across the quad, level */
+	float tt = dot(t, t), xx = dot(X, X), yy = dot(Y, Y), xy = dot(X, Y), det = xx * yy - xy * xy;
+	if (tt < 1e-20 || det < 1e-6 * xx * yy) return vec2(0.0);
+	float f = fract(vBend.z), k = vBend.z < 1.0 ? 1.0 - f : -0.5 * f * (1.0 - f);
+	vec3 T = vec3(t.x, 0.0, t.y) * (dot(vBend.xy, t) / tt * k);
+	float a = dot(T, X), b = dot(T, Y);
+	vec2 d = ((a * yy - b * xy) * dFdx(vMapUv) + (b * xx - a * xy) * dFdy(vMapUv)) / det;
+	vec2 m = 3.0 / vec2(textureSize(map, 0));
+	return clamp(d, -m, m);
+}` : "vec2 bendUv() { return vec2(0.0); }";
+    const SUN_FRAG = `centroid varying vec3 vSunAdd, vSunFull, vLampAdd;
 varying vec3 vWPos, vEye;
 varying float vPlant, vLeaf;
 uniform vec3 uSun;
@@ -333,11 +409,18 @@ float sunDiffuse() {
 vec3 throughLeaf(vec3 sa) {
 	return mix(vec3(1.0), sa / max(max(sa.r, max(sa.g, sa.b)), 1e-3), ${LEAF_TINT.toFixed(3)});
 }
-/* what the sun adds here */
-vec3 sunLight() {
-	vec3 sa = max(vSunAdd, 0.0);
+/* The light where the sun adds sl to vc, lamps' light la in it. In the sun
+   lamps fill up to full light (0.5) and no further: as a plain sum the sand
+   round a lantern was twice as bright as noon, flat white, and bloomed. */
+vec3 sunned(vec3 vc, vec3 la, vec3 sl) {
+	vec3 day = vc - la + sl, room = max(0.5 - day, 0.0), h = max(1.0 - abs(la - room) / 0.1, 0.0);
+	return max(day + max(min(la, room) - h * h * 0.025, 0.0), vc);
+}
+/* what the sun adds here, sunIn as the corners have it */
+vec3 sunLight(vec3 sunIn) {
+	vec3 sa = max(sunIn, 0.0);
 	if (vPlant > 0.5) return sa * (sunDiffuse() + ${(PLANT_SSS / SUN_REF).toFixed(4)} * uPlantSss * throughLeaf(sa));
-	if (vLeaf < 0.5) return vSunAdd * sunDiffuse();
+	if (vLeaf < 0.5) return sunIn * sunDiffuse();
 	vec3 Nc = faceCross();
 	float Nl = length(Nc), d = Nl < 1e-9 ? 0.0 : dot(Nc / Nl, uSun);
 	if (dot(Nc, vEye) > 0.0) d = -d;
@@ -414,6 +497,9 @@ float caustic() {
             "\n\tif (gl_FragColor.a >= 1.0) gl_FragColor.a = 1.0 + min(max(lit.r, max(lit.g, lit.b)), 60.0);");
         mat.onBeforeCompile = sh => {
             centroidColor(sh);
+            if (sunlit) sh.fragmentShader = sh.fragmentShader
+                .replace("#include <map_pars_fragment>", "#include <map_pars_fragment>\n#ifdef USE_MAP\n" + BEND_GLSL + "\n#endif")
+                .replace("textureGrad(map, vMapIn,", "textureGrad(map, vMapIn + bendUv(),");
             patchFog(sh);
             Object.assign(sh.uniforms, rayU);
             if (sunlit) Object.assign(sh.uniforms, sunU, waveU, flameU, { uSun: { value: SUN_DIR } });
@@ -423,17 +509,17 @@ float caustic() {
                     .replace("#include <begin_vertex>", "#include <begin_vertex>\n\ttransformed += sway();")
                     .replace("#include <project_vertex>", "#include <project_vertex>\n\t" + SUN_VERT_MAIN );
                 sh.fragmentShader = sh.fragmentShader.replace("#include <common>",
-                    "#include <common>\n" + (sunlit ? SUN_FRAG : "vec3 sunLight() { return vec3(0.0); }") + "\n" + LIFT_GLSL)
+                    "#include <common>\n" + (sunlit ? SUN_FRAG : "const vec3 vSunAdd = vec3(0.0), vLampAdd = vec3(0.0);\nvec3 sunLight(vec3 s) { return s; }\nvec3 sunned(vec3 vc, vec3 la, vec3 sl) { return vc + sl; }") + "\n" + LIFT_GLSL)
                     .replace("#include <color_fragment>",
                     "vec3 tex = diffuseColor.rgb;\n\tvec3 dark = pow(vColor.rgb * 2.0, vec3(2.2));\n\t" +
-                    "vec3 lit = shadeLift(pow((vColor.rgb + sunLight()) * 2.0, vec3(2.2)), dark);\n\tdiffuseColor.rgb *= lit;\n\t" + GLOW_ADD)
+                    "vec3 lit = shadeLift(pow(sunned(vColor.rgb, vLampAdd, sunLight(vSunAdd)) * 2.0, vec3(2.2)), dark);\n\tdiffuseColor.rgb *= lit;\n\t" + GLOW_ADD)
                     .replace("#include <opaque_fragment>", LIGHT_OUT);
                 sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\n" + GLOW_VERT)
                     .replace("#include <project_vertex>", "#include <project_vertex>\n\t" + GLOW_SET);
                 sh.fragmentShader = sh.fragmentShader.replace("#include <common>", "#include <common>\nvarying float vGlow;\n" + GLOW_GLSL);
                 return;
             }
-            Object.assign(sh.uniforms, shadowU, rippleU);
+            Object.assign(sh.uniforms, shadowU, rippleU, app.lampU);
             sh.vertexShader = sh.vertexShader
                 .replace("#include <common>", "#include <common>\n" + SUN_VERT + "\n" + GLOW_VERT)
                 .replace("#include <begin_vertex>", "#include <begin_vertex>\n\ttransformed += sway();")
@@ -446,12 +532,16 @@ ${SUN_FRAG}
 varying float vGlow;
 ${GLOW_GLSL}
 ${FLICKER_GLSL}
+uniform highp sampler2D tCells;
 uniform sampler2D tShadow, tPlant, tShadow2, tPlant2, tThin, tThin2;
 uniform mat4 uShadowMat, uShadowMat2;
-uniform float uShadowTexel, uShadowMix;
+uniform float uShadowTexel, uCasOn, uShadowMix;
+uniform mat4 uCasMat[4], uLiveMat, uLiveMat2;
+uniform float uCasTexel[4];
 ${LIFT_GLSL}
 float nearDiff(sampler2D map, vec2 uv, float z) { return (z - texture2D(map, uv).r) * ${SHADOW_RANGE}.0; }
 ${RIPPLE > 0 ? RIPPLE_GLSL : "uniform float uPixK;"}
+${app.LAMPS_ON ? app.LAMP_GLSL : "float lampLive() { return 1.0; }"}
 ${CAUSTIC_GLSL}
 float nearHit(float diff, float bias) { return step(bias, diff) * (1.0 - smoothstep(${NEAR0.toFixed(2)}, ${NEAR1.toFixed(2)}, diff)); }
 /* a thin blocker's (see THIN_A) shadow is the map's to THIN_NEAR1, as the bake leaves it */
@@ -481,7 +571,7 @@ float penTap(sampler2D tShadow, sampler2D tPlant, vec3 s, vec2 slope, vec2 o, fl
 	return k;
 }
 /* 0..1: how much a blocker that starts less than ${NEAR1} blocks towards the sun hides it, by one map pair */
-float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uShadowMat) {
+float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uShadowMat, float texel) {
 	vec3 Nc = faceCross();
 	float Nl = length(Nc);
 	if (Nl < 1e-9) return 0.0;
@@ -493,7 +583,7 @@ float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uS
 	   quad, its two triangles took planes of their own that ran into the
 	   ground under it, and the shade on grass flickered in triangles. */
 	if (vPlant > 0.5) N = uSun;
-	vec3 s = (uShadowMat * vec4(vWPos + N * uShadowTexel * 1.5, 1.0)).xyz * 0.5 + 0.5;
+	vec3 s = (uShadowMat * vec4(vWPos + N * texel * 1.5, 1.0)).xyz * 0.5 + 0.5;
 	float edge = max(abs(s.x - 0.5), abs(s.y - 0.5)) * 2.0;
 	if (edge >= 1.0) return 0.0;
 	/* a lit face meets itself in the map: compare each tap with this
@@ -502,26 +592,15 @@ float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uS
 	vec3 sx = 0.5 * (mat3(uShadowMat) * dFdx(vEye)), sy = 0.5 * (mat3(uShadowMat) * dFdy(vEye));
 	float det = sx.x * sy.y - sx.y * sy.x;
 	vec2 slope = vPlant < 0.5 && abs(det) > 1e-14 ? vec2(sx.z * sy.y - sx.y * sy.z, sx.x * sy.z - sx.z * sy.x) / det : vec2(0.0);
-	float bias = vPlant > 0.5 ? ${PLANT_BIAS.toFixed(2)} : 0.01 + uShadowTexel * 0.5;
+	float bias = vPlant > 0.5 ? ${PLANT_BIAS.toFixed(2)} : 0.01 + texel * 0.5;
 	s.xy += (mat3(uShadowMat) * gShift).xy * 0.5; /* under rippling water (caustic) */
 	float texelUv = 1.0 / ${SHADOW_SIZE}.0;
-	float perBlock = 1.0 / (uShadowTexel * ${SHADOW_SIZE}.0); /* uv per block */
-	/* spirals of taps the same for every pixel: turned per pixel, their
-	   steps read as grain wherever a penumbra spans a few pixels */
-	/* the mean distance to the blockers around sets the penumbra, never
-	   wider than the search: the widest, a thin one THIN_NEAR1 blocks off */
-	float penR = (0.01 + ${THIN_NEAR1.toFixed(1)} * ${PENUMBRA}) * perBlock, searchR = max(penR, 1.5 * texelUv);
+	float perBlock = 1.0 / (texel * ${SHADOW_SIZE}.0); /* uv per block */
 	float fade = 1.0 - smoothstep(0.85, 1.0, edge);
-	/* Where the widest penumbra is narrower than a pixel or a texel or
-	   so (the map is spread wide when the view takes in much), the search
-	   can find nothing the filter does not: four taps across the larger
-	   of the two do, rather than the search and its eight. Seen from high
-	   up each block is a few pixels, its triangles shade in 2x2 blocks
-	   of them whatever the resolution, and the filter was three quarters
-	   of the frame. Both are taken over a band, so no line shows. */
-	float foot = distance(cameraPosition, vWPos) * uPixK * perBlock; /* map uv per pixel */
-	float far = smoothstep(0.5, 1.0, max(foot, 1.5 * texelUv) / penR), farK = 0.0;
-	if (far > 0.0) {
+	/* four taps across a pixel or a texel, whichever is larger: from
+	   LIVE0 on a block is a few pixels */
+	float foot = distance(cameraPosition, vWPos) * uPixK * perBlock, farK; /* map uv per pixel */
+	{
 		float r = max(0.35 * foot, 0.7 * texelUv);
 		vec2 o0 = vec2(r, 0.5 * r), o1 = vec2(-0.5 * r, r);
 		/* thin (THIN_A) if any tap's nearest blocker is: those shade
@@ -532,35 +611,8 @@ float nearShadowIn(sampler2D tShadow, sampler2D tPlant, sampler2D tThin, mat4 uS
 		farK = 0.25 * (penTap(tShadow, tPlant, s, slope, o0, bias, th, solid) + penTap(tShadow, tPlant, s, slope, o1, bias, th, solid) +
 		               penTap(tShadow, tPlant, s, slope, -o0, bias, th, solid) + penTap(tShadow, tPlant, s, slope, -o1, bias, th, solid));
 		farK = max(farK, solid);
-		if (far >= 1.0) return farK * fade;
 	}
-	float dsum = 0.0, nb = 0.0;
-	/* whether a blocker found is thin; the taps below take it from here */
-	float thin = 0.0, nsolid = 0.0;
-	for (int i = 0; i < 12; i++) {
-		float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 12.0);
-		vec2 o = vec2(cos(a), sin(a)) * r * searchR;
-		float z = s.z + dot(slope, o);
-		/* whether it is thin, only where something is */
-		float diff = nearDiff(tShadow, s.xy + o, z), th = 0.0;
-		if (diff > bias && diff < ${THIN_NEAR1.toFixed(2)}) th = step(0.5, textureLod(tThin, s.xy + o, 0.0).r); /* filtered: half at a rim */
-		if (diff > bias && diff < farOf(th)) { dsum += diff; nb += 1.0; nsolid += 1.0; thin = max(thin, th); }
-		diff = vPlant < 0.5 ? nearDiff(tPlant, s.xy + o, z) : 0.0;
-		if (diff > bias && diff < ${NEAR1.toFixed(2)}) { dsum += diff; nb += 1.0; }
-	}
-	float k = 0.0;
-	/* every tap blocked by something solid: deep in the shadow */
-	if (nsolid == 12.0) k = 1.0;
-	else if (nb > 0.0) {
-		float pen = clamp((0.01 + dsum / nb * ${PENUMBRA}) * perBlock, texelUv, searchR);
-		for (int i = 0; i < 8; i++) {
-			float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 8.0);
-			float solid = 1.0;
-			k += penTap(tShadow, tPlant, s, slope, vec2(cos(a), sin(a)) * r * pen, bias, thin, solid);
-		}
-		k /= 8.0;
-	}
-	return mix(k, farK, far) * fade;
+	return farK * fade;
 }
 /* The sun through stained glass here, by the glass maps: its colour patches,
    which move with the sun. The bake has one colour a corner, the mean of all
@@ -592,18 +644,202 @@ vec3 throughGlass(vec3 sl) {
 	return mix(sl, white * max(k.r, max(k.g, k.b)) * g.rgb / g.a, g.a);
 }
 float nearShadow() {
-	float a = nearShadowIn(tShadow, tPlant, tThin, uShadowMat);
-	return uShadowMix > 0.0 ? mix(a, nearShadowIn(tShadow2, tPlant2, tThin2, uShadowMat2), uShadowMix) : a;
-}`)
-                .replace("#include <color_fragment>", `vec3 dark = pow(vColor.rgb * 2.0, vec3(2.2));
-	vec3 sl = sunLight();
-	if (dot(sl, vec3(1.0)) > 0.0) {
-		sl *= caustic();
-		if (uGlassOn > 0.5) sl = throughGlass(sl);
+	float a = nearShadowIn(tShadow, tPlant, tThin, uShadowMat, uShadowTexel);
+	return uShadowMix > 0.0 ? mix(a, nearShadowIn(tShadow2, tPlant2, tThin2, uShadowMat2, uShadowTexel), uShadowMix) : a;
+}
+/* ---- live shadows: everything in the sun's way, by the maps alone ----
+   A map here is M (from vEye), texel its texel in blocks, n texels a side,
+   at.xy + at.z * uv where it lies in the texture. */
+const float PEN_MAX = ${app.PEN_MAX.toFixed(2)}, PLANT_FAR = 10.0;
+struct Live { vec3 s; vec2 slope; float bias, texel, n; vec3 at; bool two; }; /* two: in the second pair of maps */
+vec3 gEx, gEy; /* vEye's steps a pixel: taken once, outside any branch */
+Live liveMap(mat4 M, float texel, float n, vec3 at, bool two, vec3 N) {
+	Live m;
+	m.s = (M * vec4(vEye + N * texel * 1.5, 1.0)).xyz * 0.5 + 0.5;
+	/* as nearShadowIn: each tap against this face's own plane there */
+	vec3 sx = 0.5 * (mat3(M) * gEx), sy = 0.5 * (mat3(M) * gEy);
+	float det = sx.x * sy.y - sx.y * sy.x;
+	m.slope = vPlant < 0.5 && abs(det) > 1e-14 ? vec2(sx.z * sy.y - sx.y * sy.z, sx.x * sy.z - sx.z * sy.x) / det : vec2(0.0);
+	m.s.xy += (mat3(M) * gShift).xy * 0.5;
+	m.bias = vPlant > 0.5 ? ${PLANT_BIAS.toFixed(2)} : 0.01 + texel * 0.5;
+	m.texel = texel; m.n = n; m.at = at; m.two = two;
+	return m;
+}
+/* hidden from all within a penumbra's reach (see drawFar), so that no look at the map would find sun */
+bool liveDeep(Live m, int k) {
+	vec3 c = floor(texelFetch(tCells, ivec2(clamp(m.s.xy, 0.0, 0.9999) * ${app.CELLS}.0) + ivec2(k & 1, k >> 1) * ${app.CELLS} + ivec2(0, ${app.CELL_Y}), 0).rgb * 255.0 + 0.5);
+	return (m.s.z - length(m.slope) * max(PEN_MAX / (m.texel * m.n), 2.0 / m.n) - (c.x * 65536.0 + c.y * 256.0 + c.z) / 16777215.0) * ${SHADOW_RANGE}.0 > m.bias;
+}
+/* how far towards the sun the map's surface at offset o lies, blocks */
+float liveDiff(Live m, vec2 o) {
+	vec2 uv = m.at.xy + m.at.z * (m.s.xy + o);
+	return (m.s.z + dot(m.slope, o) - (m.two ? textureLod(tShadow2, uv, 0.0).r : textureLod(tShadow, uv, 0.0).r)) * ${SHADOW_RANGE}.0;
+}
+float livePlant(Live m, vec2 o) {
+	vec2 uv = m.at.xy + m.at.z * (m.s.xy + o);
+	return (m.s.z + dot(m.slope, o) - (m.two ? textureLod(tPlant2, uv, 0.0).r : textureLod(tPlant, uv, 0.0).r)) * ${SHADOW_RANGE}.0;
+}
+/* Solids near and far shade apart, FAR_D blocks the line between: a post before
+   a tower has a sharp shadow in the tower's soft one, which wants a coarser map.
+   What of either hides at o, of what there is to (the near ones: all that the
+   far ones leave), blended between the four texels around. The far ones from a
+   block nearer: in the coarser map one at the line may lie short of it, and
+   was in neither, a patch of sun. */
+const float FAR_D = 8.0;
+vec2 liveTap(Live m, vec2 o, bool far) {
+	vec2 t = (m.s.xy + o) * m.n - 0.5, f = fract(t), c = (floor(t) + 0.5) / m.n - m.s.xy;
+	float d = 1.0 / m.n;
+	vec4 h = vec4(liveDiff(m, c), liveDiff(m, c + vec2(d, 0.0)), liveDiff(m, c + vec2(0.0, d)), liveDiff(m, c + vec2(d)));
+	vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y), hf = step(far ? FAR_D - 1.0 : FAR_D, h);
+	/* the far ones, and with them what is nearer of the rest */
+	return far ? vec2(dot(w, hf), dot(w, step(m.bias, h) * (1.0 - hf))) : vec2(dot(w, step(m.bias, h) * (1.0 - hf)), dot(w, 1.0 - hf));
+}
+/* What is in the way about, by its mean distance in blocks, 0 without any:
+   near solids, far ones and plants. False: solids are, all about. */
+float gSolid, gFar, gPlant;
+bool liveFind(Live m, int n) {
+	float R = max(PEN_MAX / (m.texel * m.n), 2.0 / m.n), ns = 0.0;
+	vec2 near = vec2(0.0), far = vec2(0.0), plant = vec2(0.0);
+	/* the last five just about the point: a narrow tip can lie between the rest */
+	for (int i = 0; i < 25; i++) {
+		int c = i - n;
+		if (c > 4) break;
+		float a = float(i) * 2.39996, r = c < 0 ? sqrt((float(i) + 0.5) / float(n)) : 0.0;
+		vec2 o = c < 0 ? vec2(cos(a), sin(a)) * r * R :
+			c == 4 ? vec2(0.0) : vec2(float(c & 1) * 2.0 - 1.0, float(c >> 1) * 2.0 - 1.0) * 1.6 / m.n;
+		float d = liveDiff(m, o), reach = 0.02 + 2.0 * m.texel - r * PEN_MAX;
+		if (d > m.bias) {
+			ns += 1.0;
+			/* only what is far enough off to reach here with its penumbra, faded
+			   in: taken or not, the radius jumped and left dots and hard steps */
+			float w = c < 0 ? smoothstep(-0.12, 0.12, reach + d * ${PENUMBRA}) : 1.0;
+			if (d < FAR_D) near += vec2(d, 1.0) * w; else far += vec2(d, 1.0) * w;
+		} else if (vPlant < 0.5) {
+			d = livePlant(m, o);
+			if (d > m.bias && d < PLANT_FAR && reach + d * ${PENUMBRA} > 0.0) plant += vec2(d, 1.0);
+		}
 	}
-	vec3 lit = dot(sl, vec3(1.0)) > 0.0 ? pow((vColor.rgb + sl) * 2.0, vec3(2.2)) : dark;
-	float shK = 0.0;
-	if (lit != dark && vLeaf < 0.5) { shK = nearShadow(); lit = mix(lit, dark, shK); }
+	gSolid = near.y > 1e-3 ? near.x / near.y : 0.0;
+	gFar = far.y > 1e-3 ? far.x / far.y : 0.0;
+	gPlant = plant.y > 0.0 ? plant.x / plant.y : 0.0;
+	return ns < float(n + 5);
+}
+float penOf(float d) { return min(0.01 + d * ${PENUMBRA}, PEN_MAX); }
+/* Taps count less towards the penumbra's rim: with all alike, a shadow began
+   and ended in a step where the first of them met it */
+/* near: x hidden of y there is to; far: x hidden, y the near ones' share of the rest */
+vec2 liveBlur(Live m, float pen, bool far) {
+	float R = max(pen, 2.0 * m.texel) / (m.texel * m.n);
+	vec2 k = vec2(0.0), c = vec2(0.0);
+	/* fewer where it is a pixel or two wide; anywhere else they showed the
+	   texels' steps, and across many texels 16 showed as many edges */
+	int n = R * m.texel * m.n < 2.0 * length(vEye) * uPixK ? 5 : pen > 6.0 * m.texel ? 40 : 16;
+	for (int i = 0; i < 40; i++) {
+		if (i >= n) break;
+		float a = float(i) * 2.39996, r2 = (float(i) + 0.5) / float(n);
+		vec2 h = liveTap(m, vec2(cos(a), sin(a)) * sqrt(r2) * R, far);
+		k += (1.0 - r2) * h;
+		/* mostly by the closest: farther ones meet the shadow of the block beside */
+		if (far) c += vec2(h.y, 1.0 - h.x) / (r2 * r2 + 1e-3);
+	}
+	k *= 2.0 / float(n);
+	return far ? vec2(k.x, c.y > 1e-3 ? min(c.x / c.y, 1.0) : 0.0) : k;
+}
+/* the plants' shade, theirs from gPlant blocks off */
+float livePlants(Live m) {
+	float R = max(0.01 + gPlant * ${PENUMBRA}, 1.4 * m.texel) / (m.texel * m.n), k = 0.0;
+	for (int i = 0; i < 12; i++) {
+		float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 12.0), p = livePlant(m, vec2(cos(a), sin(a)) * r * R);
+		k += step(m.bias, p) * (1.0 - smoothstep(0.6 * PLANT_FAR, PLANT_FAR, p));
+	}
+	return k * ${PLANT_CAST.toFixed(2)} / 12.0;
+}
+Live casMap(int i, vec3 N) { return liveMap(uCasMat[i], uCasTexel[i], ${CAS_SIZE}.0, vec3(float(i & 1), float(i >> 1), 1.0) * 0.5, true, N); }
+float casEdge(int i) { vec2 c = abs((uCasMat[i] * vec4(vEye, 1.0)).xy); return max(c.x, c.y); }
+/* x: 0..1 how much the sun is hidden; y: how far to go by that rather than the bake */
+vec2 liveShadow() {
+	gEx = dFdx(vEye); gEy = dFdy(vEye);
+	float on = 1.0 - smoothstep(${LIVE0}.0, ${LIVE1}.0, length(vEye));
+	if (on <= 0.0 || vLeaf > 0.5) return vec2(0.0);
+	vec3 Nc = cross(gEx, gEy);
+	float Nl = length(Nc);
+	if (Nl < 1e-12) return vec2(0.0);
+	vec3 N = Nc / Nl;
+	if (vPlant > 0.5) N = uSun;
+	else {
+		if (dot(N, vEye) > 0.0) N = -N;
+		if (dot(N, uSun) < 0.004) return vec2(1.0, on); /* turned from the sun, or edge on to it to within a float's noise */
+	}
+	bool cas = uCasOn > 0.5;
+	/* the cascade, the finest that has the point */
+	int k = 3;
+	float e = 0.0;
+	if (cas) {
+		float e0 = casEdge(0), e1 = casEdge(1), e2 = casEdge(2);
+		k = e0 < 0.93 ? 0 : e1 < 0.93 ? 1 : e2 < 0.93 ? 2 : 3;
+		if (k == 3) e = casEdge(3);
+	} else { vec2 c = abs((uLiveMat * vec4(vEye, 1.0)).xy); e = max(c.x, c.y); }
+	on *= 1.0 - smoothstep(0.8, 0.93, e);
+	if (on <= 0.0) return vec2(0.0);
+	/* one map, or while the sun moves the two either side of it */
+	float sum = 0.0;
+	for (int i = 0; i < 2; i++) {
+		float w = i == 0 ? (cas ? 1.0 : 1.0 - uShadowMix) : (cas ? 0.0 : uShadowMix);
+		if (w <= 0.0) continue;
+		Live m;
+		if (cas) m = casMap(k, N);
+		else if (i == 0) m = liveMap(uLiveMat, uShadowTexel, ${SHADOW_SIZE}.0, vec3(0.0, 0.0, 1.0), false, N);
+		else m = liveMap(uLiveMat2, uShadowTexel, ${SHADOW_SIZE}.0, vec3(0.0, 0.0, 1.0), true, N);
+		if (cas && liveDeep(m, k)) { sum += w; continue; }
+		if (!liveFind(m, length(vEye) * uPixK > 0.03 ? 10 : 20)) { sum += w; continue; }
+		float sun = 1.0;
+		if (gPlant > 0.0) sun -= livePlants(m);
+		vec2 near = gSolid + gFar > 0.0 ? liveBlur(m, penOf(gSolid), false) : vec2(0.0);
+		float by = near.y > 1e-3 ? min(near.x / near.y, 1.0) : 0.0;
+		if (gFar > 0.0) {
+			/* across many texels each tap shows as an edge of its own: from a coarser map */
+			float pen = penOf(gFar);
+			int j = k;
+			if (cas) {
+				if (j == 0 && pen > 7.0 * uCasTexel[0] && casEdge(1) < 0.93) j = 1;
+				if (j == 1 && pen > 7.0 * uCasTexel[1] && casEdge(2) < 0.93) j = 2;
+				if (j == 2 && pen > 7.0 * uCasTexel[2] && casEdge(3) < 0.93) j = 3;
+				if (j != k) m = casMap(j, N);
+			}
+			vec2 far = liveBlur(m, pen, true);
+			float open = max(1.0 - far.x, 0.0);
+			/* the near ones where the far left little to tell them by: as these taps
+			   met them, or that little came out as specks of sun */
+			by = mix(far.y, by, smoothstep(0.0, 0.4, near.y));
+			sun *= open;
+		}
+		sun *= 1.0 - by;
+		sum += w * (1.0 - sun);
+	}
+	return vec2(sum, on);
+}`)
+                .replace("#include <color_fragment>", `vec3 la = vLampAdd * lampLive(), vc = vColor.rgb - vLampAdd + la;
+	vec3 dark = pow(vc * 2.0, vec3(2.2));
+	float cau = caustic(); /* first: it says where the light bends to (gShift) */
+	vec2 live = max(vSunFull.r, max(vSunFull.g, vSunFull.b)) > 0.001 ? liveShadow() : vec2(0.0);
+	vec3 lit = dark;
+	/* by the maps alone, and by the bake with its near blockers; both where the one goes over into the other */
+	if (live.y > 0.0 && live.x < 1.0) {
+		vec3 sl = sunLight(vSunFull) * cau;
+		if (dot(sl, vec3(1.0)) > 0.0) {
+			if (uGlassOn > 0.5) sl = throughGlass(sl);
+			lit = mix(pow(sunned(vc, la, sl) * 2.0, vec3(2.2)), dark, live.x);
+		}
+	}
+	if (live.y < 1.0) {
+		vec3 sl = sunLight(vSunAdd) * cau, l = dark;
+		if (dot(sl, vec3(1.0)) > 0.0) {
+			if (uGlassOn > 0.5) sl = throughGlass(sl);
+			l = pow(sunned(vc, la, sl) * 2.0, vec3(2.2));
+			if (vLeaf < 0.5) l = mix(l, dark, nearShadow());
+		}
+		lit = mix(l, lit, live.y);
+	}
 	lit = shadeLift(lit, dark);
 	/* of a flame's two crossed planes the one seen edge on is a dark line
 	   down the other: left out (across the ground, so from above both stay) */
@@ -1004,6 +1240,6 @@ void main() {
         fragmentShader: "void main() { gl_FragColor = vec4(0.0); }",
     });
 
-    Object.assign(app, { gradK, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,
-                       patchLight, patchWater, rippleU, waterMats, waterU, waveU, flameU, FLAMES });
+    Object.assign(app, { gradK, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WIND_LEAN, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,
+                       LEAF_A, patchLight, patchWater, rippleU, waterMats, waterU, waveU, flameU, FLAMES });
 }

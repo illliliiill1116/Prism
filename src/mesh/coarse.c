@@ -61,6 +61,20 @@ void prepare_face_colors(void) {
     }
 }
 
+/* Whether a cell's side f lies on its tile's edge with a gap between the
+ * blocks right across it: the next tile may be drawn finer, and through the
+ * gap the missing side showed as a hole. */
+static int seam_open(int bx, int y, int bz, int f) {
+    int dx = DIRV[f][0], dz = DIRV[f][2];
+    int e = dx ? bx - MARGIN + (dx > 0 ? CK : 0) : bz - MARGIN + (dz > 0 ? CK : 0);
+    if (e % 64) return 0;
+    for (int k = 0; k < CK; k++) {
+        int x = dx ? (dx > 0 ? bx + CK : bx - 1) : bx + k, z = dz ? (dz > 0 ? bz + CK : bz - 1) : bz + k;
+        if (fine_kind(x, y, z) != 1) return 1;
+    }
+    return 0;
+}
+
 /* One chunk's cells: solid where a quarter of the blocks are (at half,
  * sparse canopies - spruce, the edges of any crown - fell through and far
  * forests turned to bare ground), water where half are water. A face's colour is the mean of the blocks behind
@@ -101,7 +115,8 @@ void mesh_coarse(worker_t *w, int cx, int cz) {
                     continue;
                 }
                 for (int f = 0; f < FACE_COUNT; f++) {
-                    if (KIND(i + DIRV[f][0], y + DIRV[f][1], j + DIRV[f][2]) == 1) continue;
+                    if (KIND(i + DIRV[f][0], y + DIRV[f][1], j + DIRV[f][2]) == 1 &&
+                        !(f >= 2 && seam_open(bx, y, bz, f))) continue;
                     double se[3] = { 0 }, sa[3] = { 0 };
                     int ne = 0, na = 0, nleaf = 0;
                     for (int dz = 0; dz < CK; dz++)
