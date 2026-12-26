@@ -99,6 +99,7 @@ export function setupFrame(app) {
     }
     function draw() {
         if (app.dead) return;
+        if (!app.canDraw) { if (app.map) app.updateTiles(); return; } /* see warm.js */
         stats.draws++;
         if (!viewTimer) viewTimer = setTimeout(saveView, 500);
         waveU.uTime.value = (app.shot ? app.shot.time : performance.now()) / 1000;

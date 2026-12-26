@@ -23,6 +23,7 @@
 | `viewer/js/sun.js`, `sky.js`, `air.js` | The sun and moon; the sky dome and stars; haze and light shafts |
 | `viewer/js/materials.js`, `shadows.js` | How the tiles take the light; the live shadow maps |
 | `viewer/js/effects.js`, `frame.js` | Post-processing (FX); drawing a frame |
+| `viewer/js/lamps.js`, `anim.js`, `warm.js` | Shadows of the lamps near the eye; flames, smoke and flicker; compiling the shaders in the background at the start |
 | `viewer/js/map.js`, `tile.js`, `tile-worker.js` | Loading tiles by distance; decoding them, in workers |
 | `viewer/js/controls.js`, `walk.js`, `lens.js`, `photo.js` | Moving about and fly mode; walking; the camera panel; photos |
 | `viewer/js/glb.js`, `diag.js` | A single region's `region.glb`; `?diag` and `?diag&bench` |

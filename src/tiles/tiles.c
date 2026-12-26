@@ -3,13 +3,14 @@
  * all of a region in one file (write_tiles). */
 #include "prism.h"
 
-/* One tile's quads, "M3TA" (a level part starts from the encoder's state
+/* One tile's quads, "M3TB" (a level part starts from the encoder's state
  * at the end of its shared part, see pack_level_tiles): u32 quads per material (x MAT_COUNT), u32 byte
  * length of each column (x TC_COUNT), then the columns, each padded to 4
  * bytes. The viewer unpacks them, losslessly, into the vertices the glb
  * holds (int16 x,y,z,0 in 1/POS_Q block from the region centre, uint16 u,v
- * normalized, COLOR_0 + _SUN + _SUNWIN + _BLK + _BNC + _BAMP): quads by material in emission order,
- * 4 vertices each. Per quad:
+ * normalized, COLOR_0 + _SUN + _SUNWIN + _BLK + _BNC + _BAMP): quads by material, 4 vertices each,
+ * in emission order or the one-sided materials' by where they face
+ * (by_facing), whichever gzip packs tighter (part_payload). Per quad:
  *   mode  u8: bits 0-1 uv rotation k, 2 no sun at any corner (no window),
  *         3 plant (_SUN alpha 0; with hit bit 4, LEAF_ALPHA), 4-5 shape (QS_*), 6 uv as 4 corners,
  *         7 emits light: then emit u8, the colour alpha (else 0)
@@ -17,6 +18,8 @@
  *   QS_AXIS: dir u8 d1 * 6 + d2 (d = axis * 2 + negative) and len u16 x2,
  *         edges along axes: corner 1 = 0 + e1, 2 = 0 + e1 + e2, 3 = 0 + e2
  *   QS_PARA: edge i16 x6, e1 then e2;  QS_ANY: edge i16 x9, corners 1-3 - 0
+ *   uvi   u16, planar as win: which of the part's distinct uvs, in the order
+ *         they first come; the next new one's number, or UV_FULL, and uv has it
  *   uv    u16 x4: corner k's u,v then corner k+2's; corner i takes u from
  *         k if (i - k) & 3 is 0 or 3, else from k+2, and v from k if it is
  *         0 or 1. With bit 6, u16 x8, each corner's.
@@ -24,8 +27,11 @@
  *         corner at its position with the same dir (QS_AXIS quads only;
  *         other quads' bit 3: a plant hanging from above, see emit_quad);
  *         bit 4, _SUN alpha is THIN_ALPHA; bit 5, some corner has block
- *         light; bit 6, tinted; bit 7, colours kept as they are (raw)
- *   shade u8 unless raw, the light's falloff for the quad's normal x 255
+ *         light; bit 6, tinted; bit 7, colours kept as they are (raw).
+ *         For QS_AXIS bits 0-3 are flipped where such a corner has been
+ *         (whatever its colours), which leaves them mostly 0
+ *   shade u8 unless raw, the light's falloff for the quad's normal x 255,
+ *         xor the last one with the same dir (or with none) in this part
  * Per corner not hit, the colours: raw, lit (rgb COLOR_0 then, unless
  * mode bit 2, rgb _SUN) and with hit bit 5 blk (rgb _BLK); else what bake()
  * made them of, which the viewer works out as light_from_par does (each
@@ -36,7 +42,8 @@
  * colour. Then, unless mode bit 2:
  *   win   the first window's start and end in 4ths of the arc (255 as 64),
  *         the start + 128 when there is a second, in win2 the same way;
- *         each planar: every corner's first byte, then every second
+ *         each planar: every corner's first byte, then every second.
+ *         One for all four corners of a plant only level 0 draws (middling_window)
  * and last bamp u8, _BAMP's first byte, and when it is not 0 bnc rgb, _BNC.
  * A plant's quad (mode bit 3, not a leaf) has pflag u8: bit 0, level 1
  * draws the plant too (plant_far), so the viewer does not fade it out.
@@ -45,7 +52,7 @@
  * of the bytes in all). */
 enum { TC_MODE, TC_HIT, TC_DIR, TC_LEN, TC_EDGE, TC_P0, TC_UV, TC_LIT, TC_EMIT, TC_WIN, TC_BLK,
        TC_SHADE, TC_SKY, TC_BQ, TC_TINT, TC_WATT, TC_WCOL, TC_WIN2,
-       TC_BAMP, TC_BNC, TC_PFLAG, TC_BCOL, TC_COUNT };
+       TC_BAMP, TC_BNC, TC_PFLAG, TC_BCOL, TC_UVI, TC_COUNT };
 
 enum { QS_AXIS, QS_PARA, QS_ANY };
 
@@ -88,6 +95,17 @@ static void tenc_rewind(tenc_t *e) {
 
 static void tenc_free(tenc_t *e) { free(e->seen); free(e->undo); }
 
+/* The slot of an axis quad's corner at p with this dir: its own, or the
+ * empty one it would take. */
+static litslot_t *lit_slot(const tenc_t *e, const int16_t p[3], int dir) {
+    uint32_t h = ((uint32_t)(uint16_t)p[0] * 73856093u) ^ ((uint32_t)(uint16_t)p[1] * 19349663u) ^
+                 ((uint32_t)(uint16_t)p[2] * 83492791u) ^ ((uint32_t)dir * 2654435761u);
+    for (size_t j = h & (e->cap - 1);; j = (j + 1) & (e->cap - 1)) {
+        litslot_t *s = &e->seen[j];
+        if (!s->used || (s->dir == dir && !memcmp(s->p, p, sizeof s->p))) return s;
+    }
+}
+
 /* The quads a payload holds: per material, indices into mb[m]. */
 typedef struct { const mbuf_t *mb[MAT_COUNT]; const size_t *qi[MAT_COUNT]; size_t n[MAT_COUNT]; } quadset_t;
 
@@ -126,20 +144,86 @@ static void light_from_par(const uint8_t *R, int nosun, uint8_t out[9]) {
     }
 }
 
-static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
+/* Of a quad's corners (col at C) the windows of the one the sun reaches
+ * second longest. For plants: the viewer has their sun from its shadow maps
+ * up to 110 blocks off, and at 180 they have faded out, so four windows a
+ * blade were a third of the bytes for what is a pixel by then. */
+static const uint8_t *middling_window(const uint8_t *C) {
+    int open[4], best = 0, second = -1;
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *w = C + i * VSTRIDE + 8;
+        open[i] = (w[1] > w[0] ? w[1] - w[0] : 0) + (w[3] > w[2] ? w[3] - w[2] : 0);
+    }
+    for (int i = 1; i < 4; i++) if (open[i] > open[best]) best = i;
+    for (int i = 0; i < 4; i++) if (i != best && (second < 0 || open[i] > open[second])) second = i;
+    return C + second * VSTRIDE + 8;
+}
+
+/* n quads of mb (qi), in the same order but for where they face: along +x,
+ * -x, +y, -y, +z, -z, then any other way. Quads in one plane stay in turn:
+ * the later is drawn over the earlier (a grass block's side). */
+static size_t *by_facing(const mbuf_t *mb, const size_t *qi, size_t n) {
+    size_t *out = malloc((n ? n : 1) * sizeof *out), at[8] = { 0 };
+    uint8_t *cls = malloc(n ? n : 1);
+    if (!out || !cls) { fprintf(stderr, "oom\n"); exit(1); }
+    for (size_t k = 0; k < n; k++) {
+        const float *p = mb->pos + qi[k] * 12;
+        float a[3], b[3];
+        for (int i = 0; i < 3; i++) { a[i] = p[3 + i] - p[i]; b[i] = p[9 + i] - p[i]; }
+        cls[k] = 6;
+        for (int i = 0; i < 3; i++) {
+            const int j = (i + 1) % 3, l = (i + 2) % 3;
+            const float d = b[j] * a[l] - b[l] * a[j];
+            if (d != 0 && b[l] * a[i] == b[i] * a[l] && b[i] * a[j] == b[j] * a[i]) cls[k] = (uint8_t)(i * 2 + (d < 0));
+        }
+        at[cls[k] + 1]++;
+    }
+    for (int c = 1; c < 8; c++) at[c] += at[c - 1];
+    for (size_t k = 0; k < n; k++) out[at[cls[k]]++] = qi[k];
+    free(cls);
+    return out;
+}
+
+/* The distinct uvs of a part, by hash: slot -> number + 1, and each one's
+ * bytes as the first quad with them had them. */
+enum { UV_FULL = 65535 };
+typedef struct { uint32_t *slot; uint8_t (*uv)[17]; size_t cap; uint32_t n; } uvtab_t;
+
+/* the number of the n bytes at uv, added if they are new (then *fresh) */
+static uint32_t uv_number(uvtab_t *t, const void *uv, uint8_t n, int *fresh) {
+    uint8_t key[17] = { n };
+    memcpy(key + 1, uv, n);
+    uint64_t h = 1469598103934665603u;
+    for (int i = 0; i < 17; i++) h = (h ^ key[i]) * 1099511628211u;
+    size_t j = (size_t)(h ^ h >> 32) & (t->cap - 1);
+    for (; t->slot[j]; j = (j + 1) & (t->cap - 1))
+        if (!memcmp(t->uv[t->slot[j] - 1], key, sizeof key)) { *fresh = 0; return t->slot[j] - 1; }
+    *fresh = 1;
+    if (t->n == UV_FULL) return UV_FULL;
+    memcpy(t->uv[t->n], key, sizeof key);
+    t->slot[j] = ++t->n;
+    return t->n - 1;
+}
+
+static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e, int sort) {
     uint32_t nq[MAT_COUNT];
     size_t total = 0;
     for (int m = 0; m < MAT_COUNT; m++) total += nq[m] = (uint32_t)qs->n[m];
     if (!total) return 0;
     bytes_t col[TC_COUNT] = { 0 };
-    const size_t cap = e->cap;
-    litslot_t *seen = e->seen;
     int16_t *prev = e->prev;
-    bytes_t win = { 0 }, win2 = { 0 };
+    bytes_t win = { 0 }, win2 = { 0 }, uvi = { 0 };
+    uint8_t shade[37] = { 0 }; /* the last, by dir + 1 */
+    uvtab_t uvs = { .cap = 16 };
+    while (uvs.cap < total * 2 && uvs.cap < 4 * UV_FULL) uvs.cap *= 2;
+    uvs.slot = calloc(uvs.cap, sizeof *uvs.slot);
+    uvs.uv = malloc((total < UV_FULL ? total : UV_FULL) * sizeof *uvs.uv);
+    if (!uvs.slot || !uvs.uv) { fprintf(stderr, "oom\n"); exit(1); }
     for (int m = 0; m < MAT_COUNT; m++) {
         const mbuf_t *mb = qs->mb[m];
+        size_t *sorted = sort && (m == MAT_OPAQUE || m == MAT_MASK) ? by_facing(mb, qs->qi[m], qs->n[m]) : NULL;
         for (size_t k = 0; k < qs->n[m]; k++) {
-            const size_t qi = qs->qi[m][k];
+            const size_t qi = sorted ? sorted[k] : qs->qi[m][k];
             int16_t P[4][3];
             uint16_t U[4][2];
             const uint8_t *C = mb->col + qi * 4 * VSTRIDE;
@@ -161,14 +245,21 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
                 }
                 if (ok) break;
             }
+            uint16_t uv[8];
+            const uint8_t nuv = k < 4 ? 8 : 16;
             if (k < 4) {
                 mode |= (uint8_t)k;
-                bput(&col[TC_UV], U[k], 4);
-                bput(&col[TC_UV], U[(k + 2) & 3], 4);
+                memcpy(uv, U[k], 4);
+                memcpy(uv + 2, U[(k + 2) & 3], 4);
             } else {
                 mode |= 1 << 6;
-                bput(&col[TC_UV], U, sizeof U);
+                memcpy(uv, U, sizeof U);
             }
+            int fresh;
+            const uint32_t nth = uv_number(&uvs, uv, nuv, &fresh);
+            const uint8_t nth2[2] = { (uint8_t)nth, (uint8_t)(nth >> 8) };
+            bput(&uvi, nth2, 2);
+            if (fresh) bput(&col[TC_UV], uv, nuv);
 
             uint16_t d0[3];
             for (int a = 0; a < 3; a++) { d0[a] = (uint16_t)(P[0][a] - prev[a]); prev[a] = P[0][a]; }
@@ -224,33 +315,34 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
             if (raw) {
                 blk = 0;
                 for (int i = 0; i < 4; i++) blk |= C[i * VSTRIDE + 12] | C[i * VSTRIDE + 13] | C[i * VSTRIDE + 14];
-            } else
-                bput(&col[TC_SHADE], R + 5, 1);
+            } else {
+                const uint8_t sh = R[5] ^ shade[dir + 1];
+                shade[dir + 1] = R[5];
+                bput(&col[TC_SHADE], &sh, 1);
+            }
             uint8_t hit = (blk ? 1 << 5 : 0) | (raw ? 1 << 7 : tinted ? 1 << 6 : 0);
+            for (int i = 0; i < 4 && dir >= 0; i++)
+                if (lit_slot(e, P[i], dir)->used) hit ^= (uint8_t)(1 << i);
+            /* a plant only level 0 draws has one corner's windows for all four */
+            const uint8_t *one = !C[7] && dir < 0 && !(C[15] >> 1 & 1) ? middling_window(C) : NULL;
             for (int i = 0; i < 4; i++) {
                 uint8_t c6[20];
                 memcpy(c6, C + i * VSTRIDE, 3);
                 memcpy(c6 + 3, C + i * VSTRIDE + 4, 3);
-                memcpy(c6 + 6, C + i * VSTRIDE + 8, 4);
+                memcpy(c6 + 6, one ? one : C + i * VSTRIDE + 8, 4);
                 memcpy(c6 + 10, C + i * VSTRIDE + 12, 3);
                 memcpy(c6 + 13, C + i * VSTRIDE + 16, 3);
                 memcpy(c6 + 16, C + i * VSTRIDE + 20, 4); /* all but the first 0 */
-                litslot_t *s = NULL;
                 if (dir >= 0) {
-                    uint32_t h = ((uint32_t)(uint16_t)P[i][0] * 73856093u) ^ ((uint32_t)(uint16_t)P[i][1] * 19349663u) ^
-                                 ((uint32_t)(uint16_t)P[i][2] * 83492791u) ^ ((uint32_t)dir * 2654435761u);
-                    for (size_t j = h & (cap - 1);; j = (j + 1) & (cap - 1)) {
-                        s = &seen[j];
-                        if (!s->used || (s->dir == dir && !memcmp(s->p, P[i], sizeof s->p))) break;
-                    }
-                    if (s->used && !memcmp(s->c, c6, 20)) { hit |= (uint8_t)(1 << i); continue; }
+                    litslot_t *s = lit_slot(e, P[i], dir);
+                    if (s->used && !memcmp(s->c, c6, 20)) { hit ^= (uint8_t)(1 << i); continue; }
                     if (e->journal) {
                         if (e->nundo == e->cundo) {
                             e->cundo = e->cundo ? e->cundo * 2 : 4096;
                             e->undo = realloc(e->undo, e->cundo * sizeof *e->undo);
                             if (!e->undo) { fprintf(stderr, "oom\n"); exit(1); }
                         }
-                        e->undo[e->nundo++] = (undo_t){ (size_t)(s - seen), *s };
+                        e->undo[e->nundo++] = (undo_t){ (size_t)(s - e->seen), *s };
                     }
                     s->used = 1;
                     s->dir = (uint8_t)dir;
@@ -287,14 +379,19 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
             bput(&col[TC_HIT], &hit, 1);
             bput(&col[TC_MODE], &mode, 1);
         }
+        free(sorted);
     }
+    free(uvs.slot);
+    free(uvs.uv);
     for (int k = 0; k < 2; k++) {
+        for (size_t i = k; i < uvi.n; i += 2) bput(&col[TC_UVI], uvi.p + i, 1);
         for (size_t i = k; i < win.n; i += 2) bput(&col[TC_WIN], win.p + i, 1);
         for (size_t i = k; i < win2.n; i += 2) bput(&col[TC_WIN2], win2.p + i, 1);
     }
     free(win.p);
     free(win2.p);
-    bput(out, "M3TA", 4);
+    free(uvi.p);
+    bput(out, "M3TB", 4);
     bput(out, nq, sizeof nq);
     for (int c = 0; c < TC_COUNT; c++) { uint32_t n = (uint32_t)col[c].n; bput(out, &n, 4); }
     for (int c = 0; c < TC_COUNT; c++) {
@@ -307,10 +404,10 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
 
 /* data gzipped into out, a gzip member of its own (the viewer inflates
  * each part with DecompressionStream) */
-static int gz(bytes_t *out, const uint8_t *data, size_t n) {
+static int gz(bytes_t *out, const uint8_t *data, size_t n, int level) {
     z_stream zs = { 0 };
     *out = (bytes_t){ 0 };
-    if (deflateInit2(&zs, 9, Z_DEFLATED, 15 + 16, 9, Z_DEFAULT_STRATEGY) != Z_OK) return 1;
+    if (deflateInit2(&zs, level, Z_DEFLATED, 15 + 16, 9, Z_DEFAULT_STRATEGY) != Z_OK) return 1;
     size_t cap = deflateBound(&zs, (uLong)n);
     uint8_t *buf = malloc(cap);
     if (!buf) { deflateEnd(&zs); return 1; }
@@ -323,6 +420,31 @@ static int gz(bytes_t *out, const uint8_t *data, size_t n) {
     if (bad) { free(buf); return 1; }
     *out = (bytes_t){ buf, zs.total_out, cap };
     return 0;
+}
+
+/* tile_payload in the order that packs smaller, by a quick try of both.
+ * Either leaves the encoder knowing the same corners: those at one place
+ * with one dir face one way, so they keep their turn. The encoder is left
+ * marked, for the caller to rewind to where it was. */
+static size_t part_payload(bytes_t *out, const quadset_t *qs, tenc_t *e) {
+    bytes_t b[2] = { { 0 }, { 0 } }, z = { 0 };
+    size_t n = 0, len[2] = { 0, 0 };
+    int16_t prev[2][3];
+    for (int k = 0; k < 2; k++) {
+        if (k) tenc_rewind(e);
+        tenc_mark(e);
+        n = tile_payload(&b[k], qs, e, k);
+        if (!n) return 0;
+        memcpy(prev[k], e->prev, sizeof prev[k]);
+        if (gz(&z, b[k].p, b[k].n, 1)) { fprintf(stderr, "oom\n"); exit(1); }
+        len[k] = z.n;
+        free(z.p);
+    }
+    const int k = len[1] < len[0];
+    memcpy(e->prev, prev[k], sizeof e->prev);
+    free(b[!k].p);
+    *out = b[k];
+    return n;
 }
 
 /* The quads of tile t, per material, as a quadset over merged. */
@@ -420,7 +542,7 @@ static void *tile_worker(void *arg) {
             tenc_t e;
             tenc_init(&e, qs_total(&qs));
             bytes_t b = { 0 };
-            j->quads[2][t] = tile_payload(&b, &qs, &e);
+            j->quads[2][t] = part_payload(&b, &qs, &e);
             j->keep[t] = b;
             tenc_free(&e);
             for (int m = 0; m < MAT_COUNT; m++) free(ix[m]);
@@ -435,10 +557,9 @@ static void *tile_worker(void *arg) {
          * to there, level 1's */
         size_t n[3];
         for (int k = 0; k < 3; k++) {
-            if (k == 1) tenc_mark(&e);
-            if (k == 2) tenc_rewind(&e);
+            if (k == 2 && n[1]) tenc_rewind(&e);
             bytes_t b = { 0 };
-            n[k] = tile_payload(&b, &part[k], &e);
+            n[k] = part_payload(&b, &part[k], &e);
             if (n[k]) j->gz[t][k] = b; /* gzipped after, a part a job (gz_worker) */
             else free(b.p);
         }
@@ -460,7 +581,7 @@ static void *gz_worker(void *arg) {
         if (t >= j->t1) return NULL;
         bytes_t *b = &j->gz[t][i % 3], raw = *b;
         if (!raw.n) continue;
-        if (gz(b, raw.p, raw.n)) atomic_store(&j->bad, 1);
+        if (gz(b, raw.p, raw.n, 9)) atomic_store(&j->bad, 1);
         free(raw.p);
     }
 }
@@ -515,7 +636,7 @@ int pack_level2(mbuf_t merged[MAT_COUNT], size_t tile_q0[MAT_COUNT][NTILES + 1],
     for (uint32_t i = 0; i < n; i++) ent[i][2] += (uint32_t)(8 + 16 * n);
     bput(&pack, ent, 16 * n);
     if (body.n) bput(&pack, body.p, body.n);
-    int bad = gz(l2, pack.p, pack.n);
+    int bad = gz(l2, pack.p, pack.n, 9);
     free(pack.p); free(body.p);
     return bad;
 }

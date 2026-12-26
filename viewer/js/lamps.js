@@ -131,6 +131,7 @@ void main() {
 	}
 	gl_FragColor = vec4(far / 8.0, near, 0.0, 1.0);
 }`);
+    if (ON) app.warmMats.push(cellMat, edgeMat);
     function drawEdges(row) {
         rowU.value = row;
         drawFlat(cellMat, cellRT, 0, 0, 6 * CELLS, CELLS);
@@ -220,6 +221,23 @@ float lampZ(ivec2 f, vec2 uv) {
 	float z = texelFetch(tLamp, ivec2(clamp((uv * ${(0.5 / FOV).toFixed(5)} + 0.5) * ${TILE}.0, 0.0, ${TILE - 1}.0)) + f, 0).r;
 	return ${(FAR * NEAR / (FAR - NEAR)).toFixed(5)} / (${(FAR / (FAR - NEAR)).toFixed(5)} - z);
 }
+/* x: whether the face (plane, see lampHid) is hidden at uv; y: 1 over the depth of what the map has there */
+vec2 lampTap(ivec2 f, vec2 uv, vec3 plane, vec3 ends) {
+	float z = texelFetch(tLamp, ivec2(clamp((uv * ${(0.5 / FOV).toFixed(5)} + 0.5) * ${TILE}.0, 0.0, ${TILE - 1}.0)) + f, 0).r;
+	float m = (${(FAR / (FAR - NEAR)).toFixed(5)} - z) * ${((FAR - NEAR) / (FAR * NEAR)).toFixed(5)}, k = clamp(dot(plane, vec3(uv, 1.0)), ends.x, ends.y);
+	return vec2(clamp((m - k * (1.0152 + 0.0203 * k)) * ends.z, 0.0, 1.0), m);
+}
+/* the first, evenly between the map's texels */
+float lampTap4(ivec2 f, vec2 uv, vec3 plane, vec3 ends) {
+	const float T = ${(2 * FOV / TILE).toFixed(8)};
+	vec2 x = clamp((uv * ${(0.5 / FOV).toFixed(5)} + 0.5) * ${TILE}.0 - 0.5, 0.0, ${TILE - 2}.0), a = floor(x), w = x - a;
+	ivec2 t = ivec2(a) + f;
+	vec4 z = vec4(texelFetch(tLamp, t, 0).r, texelFetch(tLamp, t + ivec2(1, 0), 0).r, texelFetch(tLamp, t + ivec2(0, 1), 0).r, texelFetch(tLamp, t + 1, 0).r);
+	vec4 k = clamp(dot(plane, vec3((a + 0.5) * T - ${FOV.toFixed(2)}, 1.0)) + vec4(0.0, plane.x, plane.y, plane.x + plane.y) * T, ends.x, ends.y);
+	vec4 h = clamp(((${(FAR / (FAR - NEAR)).toFixed(5)} - z) * ${((FAR - NEAR) / (FAR * NEAR)).toFixed(5)} - k * (1.0152 + 0.0203 * k)) * ends.z, 0.0, 1.0);
+	vec2 e = mix(h.xz, h.yw, w.x);
+	return mix(e.x, e.y, w.y);
+}
 float lampHid(int i, vec3 p, vec3 N) {
 	vec3 d = p + N * 0.02 - uLampAt[i].xyz, a = abs(d);
 	float D = length(d);
@@ -236,29 +254,36 @@ float lampHid(int i, vec3 p, vec3 N) {
 	f *= ${TILE};
 	float by = clamp(e.y * 32.0 / D, 0.05, 1.0), reach = clamp(0.082 * (1.0 - by) / by, 0.02 * D, min(0.08 * D, 0.5));
 	if (reach * (1.0 + length(uv)) < e.x * d.z * ${(16 * FOV / 1).toFixed(2)} / ${CELLS}.0) return smoothstep(0.0, 0.02, d.z * 0.985 - 0.02 - lampZ(f, uv));
-	vec3 t = normalize(abs(n.z) > 0.7 ? vec3(n.z, 0.0, -n.x) : vec3(-n.y, n.x, 0.0)), b = cross(n, t);
+	/* Taps on a disc across the light's way, each against the face's own plane there: 1 over its depth is
+	   linear over the map (plane). On the face itself, lit at a slant, they fell on one another in the map,
+	   whose texels, drawn out along the face, then showed as steps. */
+	float c = dot(n, d);
+	vec3 plane = n / (abs(c) < 1e-3 ? (c < 0.0 ? -1e-3 : 1e-3) : c);
+	vec3 ends = vec3(0.7 / d.z, 1.4 / d.z, 50.0 * d.z * d.z);
 	const mat2 turn = mat2(-0.73737, 0.67549, -0.67549, -0.73737); /* by the golden angle */
 	vec2 o = vec2(1.0, 0.0);
-	float sum = 0.0, nb = 0.0;
+	float sum = 0.0, nb = 0.0, wide = (1.0 + 0.4 * length(uv)) / d.z;
 	for (int k = 0; k < 6; k++) {
-		vec3 q = d + (t * o.x + b * o.y) * (sqrt((float(k) + 0.3) / 5.3) * reach);
-		float z = lampZ(f, q.xy / q.z);
-		if (z < q.z * 0.985 - 0.02) { sum += z / q.z; nb += 1.0; }
+		vec2 h = lampTap(f, uv + o * (sqrt((float(k) + 0.3) / 5.3) * reach * wide), plane, ends);
+		sum += h.x * h.y; nb += h.x;
 		o = turn * o;
 	}
-	if (nb == 0.0) return 0.0;
-	by = clamp(sum / nb, 0.05, 1.0);
+	if (nb < 1e-3) return 0.0;
+	by = clamp(nb / (sum * d.z), 0.05, 1.0); /* how far on the way there what hides it is */
 	float R = clamp(0.07 * (1.0 - by) / by, 0.016 * D, reach * 0.85);
 	/* enough taps that none shows as a step (fewer where the blur is some pixels wide), the outermost first:
 	   where those agree so does the rest */
-	float px = R / (length(p) * uPixK), hid = 0.0, w = 0.0;
+	float pix = 1.0 / (length(p) * uPixK), px = R * pix, hid = 0.0, w = 0.0;
 	int taps = px > 14.0 ? 24 : px > 6.0 ? 16 : 8;
+	/* up close, a texel being some pixels and the blur but a few texels: evenly between the texels */
+	bool fine = d.z * pix * ${(2 * FOV / TILE).toFixed(6)} > 3.0 && R * wide < ${(9.0 * 2 * FOV / TILE).toFixed(6)};
+	if (fine) taps = min(taps, 24);
 	float per = 1.0 / float(taps);
 	for (int k = 0; k < 24; k++) {
 		if (k >= taps) break;
 		float r2 = 1.0 - (float(k) + 0.5) * per, g = 1.0 - r2 * r2;
-		vec3 q = d + (t * o.x + b * o.y) * (sqrt(r2) * R);
-		hid += g * smoothstep(0.0, 0.02, q.z * 0.985 - 0.02 - lampZ(f, q.xy / q.z)); w += g;
+		vec2 u = uv + o * (sqrt(r2) * R * wide);
+		hid += g * (fine ? lampTap4(f, u, plane, ends) : lampTap(f, u, plane, ends).x); w += g;
 		if (k == 7 && (hid <= 0.0 || hid >= w)) break;
 		o = turn * o;
 	}
@@ -284,8 +309,11 @@ float lampLive() {
 		D = sqrt(D);
 		float l = (e - D) / 15.0;
 		fill = max(fill, l * uLampMid[i].w);
-		float ndl = dot(N, d) / max(D, 1e-3);
-		if (ndl <= 0.0) continue;
+		/* a slab's top is level with the middle of a lamp's block beside it, and lit by the flame a little above:
+		   cut off at 0, rounding took the lamp in at one pixel and left it out at the next */
+		float h = dot(N, d);
+		if (h <= -0.03) continue;
+		float ndl = max(h, 0.0) / max(D, 1e-3);
 		float a = min(lvlCurve(l) * (0.15 + 0.95 * ndl), 0.97) * uLampMid[i].w;
 		a *= smoothstep(0.05, 0.11, a / max(base, 0.12)); /* too faint for its shadow to show */
 		if (a <= 0.0) continue;
@@ -307,5 +335,5 @@ float lampLive() {
 	/* not much more than baked (a room behind a wall has none of it), nor black: a lit room's walls give some back */
 	return clamp(now, base * 0.35, base * 1.12 + 0.004) / base;
 }`;
-    Object.assign(app, { LAMPS, lampU, LAMP_GLSL, LAMPS_ON: ON, renderLamps });
+    Object.assign(app, { LAMPS, lampMat, lampU, LAMP_GLSL, LAMPS_ON: ON, renderLamps });
 }

@@ -484,7 +484,7 @@ int write_glb(const char *path, mbuf_t merged[MAT_COUNT], size_t tile_q0[MAT_COU
 /* The map's format: what map.json and every index.json say they are in
  * ("format"), which the viewer checks. Bump it with any change the viewer
  * of the time could not read. */
-#define MAP_FORMAT 2
+#define MAP_FORMAT 3
 #define TILES_FILE "tiles.bin"
 
 int pack_level_tiles(mbuf_t m0[MAT_COUNT], size_t q0[MAT_COUNT][NTILES + 1], mbuf_t m1[MAT_COUNT],

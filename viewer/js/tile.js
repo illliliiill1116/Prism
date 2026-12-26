@@ -4,10 +4,10 @@
 /* Canopy plants (prism's plant_canopy: grass, kelp grown as foliage,
  * _SUN alpha CANOPY_A) do not fade: level 1 draws them as leaf blocks. */
 export const CANOPY_A = 8, LEAF_ALPHA = 240;
-/* The map format this viewer reads (prism's MAP_FORMAT; map.json and each
+/* The map formats this viewer reads (prism's MAP_FORMAT; map.json and each
  * index.json say theirs) and the file a region's tiles are in. */
-export const FORMAT = 2, TILES = "tiles.bin";
-/* An "M3TA" tile payload (prism's tile_payload says how it is packed) at
+export const FORMATS = [2, 3], TILES = "tiles.bin";
+/* An "M3TB" tile payload (prism's tile_payload says how it is packed) at
  * byte off of buf, unpacked per material into its vertices: nq
  * quads, pos int16 x,y,z and the bounce (packBounce), uv uint16 u,v, col
  * COLOR_0 + _SUN + _SUNWIN + _BLK bytes, CS a vertex. Decoded first at CW
@@ -60,8 +60,10 @@ const WIND_SKY = 4;
 export const AXES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 export function decodeTile(buf, off, cont) {
     const dv = new DataView(buf, off);
-    if (dv.getUint32(0, true) !== 0x4154334d) throw new Error("not an M3TA tile");
-    const ncol = 22;
+    /* format 2's are M3TA: without the column uvi, hit and shade as they are */
+    const magic = dv.getUint32(0, true), old = magic === 0x4154334d;
+    if (!old && magic !== 0x4254334d) throw new Error("not an M3TB tile");
+    const ncol = old ? 22 : 23;
     const nq = [], cols = [];
     for (let m = 0; m < 4; m++) nq.push(dv.getUint32(4 + m * 4, true));
     let p = off + 20 + ncol * 4;
@@ -83,6 +85,10 @@ export function decodeTile(buf, off, cont) {
     if (st) cap = st.cap;
     const kxz = st ? st.kxz : new Int32Array(cap), kyd = st ? st.kyd : new Int32Array(cap), val = st ? st.val : new Uint8Array(cap * NL), mask = cap - 1;
     const P = new Int32Array(12);
+    /* where uv, whose number is in uvi, has each of the distinct ones; the last shade by dir + 1 */
+    const uvi = old ? null : u8(22), nUv = uvi ? uvi.length >> 1 : 0, uvAt = old ? null : new Uint32Array(Math.min(nUv, 65535)), shadeOf = new Uint8Array(37);
+    let nUvs = 0, uvEnd = 0;
+    const at = [-1, -1, -1, -1]; /* the corners' slots, where they have one */
     /* windows in 4ths, a second one in win2 when the first's start has 128 */
     const nWin = cols[9][1] >> 1, nWin2 = cols[17][1] >> 1, w4 = c => c === 64 ? 255 : c << 2;
     let iWin2 = 0, iShade = 0, iSky = 0, iBq = 0, iTint = 0, iWa = 0, iBamp = 0, iBnc = 0, iPf = 0;
@@ -115,6 +121,15 @@ export function decodeTile(buf, off, cont) {
             } else {
                 for (let k = 3; k < 12; k++) P[k] = P[k % 3] + edge[iEdge++];
             }
+            if (!old) {
+                const k = uvi[q] | uvi[nUv + q] << 8;
+                if (k < nUvs) iUv = uvAt[k];
+                else {
+                    iUv = uvEnd;
+                    if (k < 65535) uvAt[nUvs++] = uvEnd;
+                    uvEnd += md & 64 ? 8 : 4;
+                }
+            }
             const v0 = i * 4;
             for (let c = 0; c < 4; c++)
                 for (let a = 0; a < 3; a++) pos[(v0 + c) * 4 + a] = P[c * 3 + a];
@@ -129,15 +144,24 @@ export function decodeTile(buf, off, cont) {
                     uv[(v0 + c) * 2 + 1] = j < 2 ? w0 : w1;
                 }
             }
-            const sun = md & 4 /* no sun */, plant = md & 8, h = hit[q], emit = md & 128 ? emits[iEmit++] : 0;
+            const sun = md & 4 /* no sun */, plant = md & 8, emit = md & 128 ? emits[iEmit++] : 0;
+            let h = hit[q];
+            if (!old && dir >= 0) /* flipped where the corner has been */
+                for (let c = 0; c < 4; c++) {
+                    const a = P[c * 3] << 16 | (P[c * 3 + 2] & 0xffff), b = (P[c * 3 + 1] * 64 + dir) + 1;
+                    let j = (Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca77)) & mask;
+                    while (kyd[j] && (kxz[j] !== a || kyd[j] !== b)) j = (j + 1) & mask;
+                    if (kyd[j]) { h ^= 1 << c; at[c] = j; } else at[c] = -1;
+                }
             const sunA = plant ? (h & 16 ? LEAF_ALPHA : pflags[iPf++] & 1 ? CANOPY_A : 0) : h & 16 ? 191 : 255;
             /* a quad with hit bit 7 keeps its colours as they are; the rest
                are worked out (lightFromPar) */
-            const raw = h & 128, shade = raw ? 0 : shades[iShade++];
+            const raw = h & 128, shade = raw ? 0 : old ? shades[iShade++] : shadeOf[dir + 1] ^= shades[iShade++];
             for (let c = 0; c < 4; c++) {
                 const o = (v0 + c) * CW;
                 let slot = -1;
-                if (dir >= 0) {
+                if (dir >= 0 && at[c] >= 0) slot = at[c];
+                else if (dir >= 0) {
                     const a = P[c * 3] << 16 | (P[c * 3 + 2] & 0xffff), b = (P[c * 3 + 1] * 64 + dir) + 1;
                     slot = (Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca77)) & mask;
                     while (kyd[slot] && (kxz[slot] !== a || kyd[slot] !== b)) slot = (slot + 1) & mask;
@@ -156,7 +180,7 @@ export function decodeTile(buf, off, cont) {
                         else { col[o + 10] = 255; col[o + 11] = 0; }
                     }
                     if ((col[o + 20] = bamps[iBamp++])) for (let k = 0; k < 3; k++) col[o + 16 + k] = bncs[iBnc++];
-                    col[o + 15] = 2;
+                    col[o + 15] = 2 | 4 << 2;
                     if (raw) {
                         const nb = sun ? 3 : 6;
                         for (let k = 0; k < nb; k++) col[o + LIT_AT[k]] = lit[iLit + k];
@@ -165,7 +189,7 @@ export function decodeTile(buf, off, cont) {
                     } else {
                         /* the sun's light also where the windows are empty: up close the shadow maps say what it reaches */
                         const s0 = skys[iSky++];
-                        if (s0 >> 5 || (s0 & 31) < WIND_SKY) col[o + 15] = 0;
+                        col[o + 15] = (s0 >> 5 || (s0 & 31) < WIND_SKY ? 0 : 2) | s0 >> 5 << 2;
                         const bi = h & 32 ? 3 * iBq : 0;
                         lightFromPar(col, o, s0, h & 32 ? bqs[iBq++] : 0, h & 32 ? bcols : null, bi, h & 64 ? tints : null, iTint, shade, s0 >> 5 ? watt[iWa] : 0, wcol, iWa * 3);
                         if (h & 64) iTint += 3;
@@ -175,8 +199,8 @@ export function decodeTile(buf, off, cont) {
                 }
                 col[o + 3] = emit;
                 col[o + 7] = sunA;
-                /* for plantSway: 1 hangs from above, 2 out in the wind */
-                col[o + 15] = plant ? (col[o + 15] & 2) | (dir < 0 && h & 8 ? 1 : 0) : 0;
+                /* for plantSway: 1 hangs from above, 2 out in the wind; of the rest 4 x how many of the corner's 4 samples are wet */
+                col[o + 15] = plant ? (col[o + 15] & 2) | (dir < 0 && h & 8 ? 1 : 0) : col[o + 15] & 28;
             }
         }
         out.push({ n, pos, uv, col });
@@ -239,8 +263,9 @@ export function plantSway(n, pos, col) {
     const quads = [], hang = [], still = [];
     for (let i = 0; i < n; i++) {
         const hangs = col[i * 4 * CW + 15] & 1, windy = col[i * 4 * CW + 15] >> 1;
-        for (let c = 0; c < 4; c++) col[(i * 4 + c) * CW + 15] = 0;
-        if (col[i * 4 * CW + 7] > CANOPY_A) continue; /* plants only (canopy ones too) */
+        const plant = col[i * 4 * CW + 7] <= CANOPY_A; /* plants only (canopy ones too); what is not keeps 2 x its wet samples, for caustic() */
+        for (let c = 0; c < 4; c++) col[(i * 4 + c) * CW + 15] = plant ? 0 : col[(i * 4 + c) * CW + 15] >> 1;
+        if (!plant) continue;
         const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
         for (let c = 0; c < 4; c++)
             for (let a = 0; a < 3; a++) { const v = pos[(i * 4 + c) * 4 + a]; lo[a] = Math.min(lo[a], v); hi[a] = Math.max(hi[a], v); }

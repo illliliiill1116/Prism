@@ -40,6 +40,7 @@ import { setupControls } from "./controls.js";
 import { setupWalk } from "./walk.js";
 import { setupLens } from "./lens.js";
 import { setupPhoto } from "./photo.js";
+import { setupWarm } from "./warm.js";
 
 /* the URL parameters that make up the view (see onView) */
 export const VIEW_KEYS = ["cam", "at", "sun", "fly", "walk", "fov", "ev", "wb", "fstop", "mini"];
@@ -145,6 +146,8 @@ export function createViewer(container, options = {}) {
        see), lowered while frames come slow (see adaptResolution); ?pr= fixes it. */
     const PR_MAX = q.has("pr") ? Number(q.get("pr")) : Math.min(window.devicePixelRatio, 2);
     const PR_MIN = q.has("pr") ? PR_MAX : Math.min(1, PR_MAX);
+    /* asking a program for its errors holds the page 0.1 s each, at its first use */
+    renderer.debug.checkShaderErrors = !!options.testHooks && !q.has("quick");
     renderer.setPixelRatio(PR_MAX);
     renderer.setSize(app.width, app.height);
     root.prepend(renderer.domElement);
@@ -188,6 +191,7 @@ export function createViewer(container, options = {}) {
     setupLens(app);
     setupPhoto(app);
     setupBench(app);
+    setupWarm(app);
 
     /* the element's size, whatever changes it */
     function resize() {

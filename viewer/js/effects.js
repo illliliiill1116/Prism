@@ -117,6 +117,7 @@ void main() {
      * while it draws into the multisampled buffers - no feedback loop. */
     const LAYER_OVER = 1, LAYER_FILTER = 2; /* the glass's filter (glassFilter) and smoke, drawn with the first */
     const LAYER_FLAME = 3; /* with the scene, but out of the shadow maps */
+    const LAYER_SOLID = 4; /* besides 0, what solids draws */
     const dofDepth = { value: null };
     /* the first part of a screen-sized frame, kept for a photo's tiles: its
      * colour, and its depth as view-space z (see WATER_SCENE_GLSL) */
@@ -265,13 +266,42 @@ void main() {
             renderer.autoClear = ac;
         },
     };
+    /* The solids' depth alone, before the scene: what a wall hides then fails
+     * the depth test instead of being lit first, which costs far more (the sun's
+     * and the lamps' shadows) than drawing it twice. Only those near, which do
+     * the hiding; past that it is vertices for little. Drawn a hair farther off
+     * than it is, so that the scene's own pass is never behind it; without what
+     * gives light, whose texels may be left out (see flicker's discard). */
+    const solidMat = new THREE.ShaderMaterial({
+        vertexShader: `attribute float glow;
+void main() { gl_Position = glow > 0.0 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMatrix * (modelViewMatrix * vec4(position, 1.0)); }`,
+        fragmentShader: "void main() { gl_FragColor = vec4(1.0); }",
+        colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    });
     class SplitRenderPass extends Pass {
-        constructor() { super(); this.needsSwap = false; }
+        constructor() { super(); this.needsSwap = false; this.solidFar = 96; }
+        solids(renderer) {
+            let n = 0;
+            for (const [o] of app.shadowMeshes) {
+                if (o.material.name !== "OPAQUE") continue;
+                const t = o.userData.tile;
+                if (o.visible && (!t || t.d < this.solidFar)) { o.layers.enable(LAYER_SOLID); n++; } else o.layers.disable(LAYER_SOLID);
+            }
+            if (!n) return false;
+            camera.layers.set(LAYER_SOLID);
+            scene.overrideMaterial = solidMat;
+            renderer.render(scene, camera);
+            scene.overrideMaterial = null;
+            return true;
+        }
         render(renderer, writeBuffer, readBuffer) {
             renderer.setRenderTarget(readBuffer);
+            const drawn = this.solids(renderer), clear = renderer.autoClear;
             camera.layers.set(0);
             camera.layers.enable(LAYER_FLAME);
+            if (drawn) renderer.autoClear = false;
             renderer.render(scene, camera);
+            renderer.autoClear = clear;
             if (AO > 0) contact.render(renderer, readBuffer);
             if (shotGrab.want) { shotGrab.take(renderer, readBuffer); renderer.setRenderTarget(readBuffer); }
             waterU.tScene.value = readBuffer.texture;
@@ -603,6 +633,10 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
         grade.uniforms.uAspect.value = app.width / app.height;
     }
     sizeEffects();
+    /* the passes' materials, wherever each keeps its own */
+    const matsIn = o => Object.values(o).flatMap(v => (Array.isArray(v) ? v : [v])).filter(v => v && v.isMaterial);
+    app.warmInScene.push(solidMat);
+    for (const o of [contact, ...composer.passes]) app.warmMats.push(...(o.isMaterial ? [o] : matsIn(o)));
 
     app.fx = !q.has("fx") || q.get("fx") !== "0";
     /* The miniature blur only reads right from a middle distance looking down:

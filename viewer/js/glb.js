@@ -21,6 +21,9 @@ export function setupGlb(app) {
                     g.setAttribute(a, g.getAttribute("_" + a));
                     g.deleteAttribute("_" + a);
                 }
+            /* a .glb does not say what is under water (vWet): whatever has water towards the sun is taken for it */
+            const blk = g.getAttribute("blk"), sun = g.getAttribute("sun");
+            if (blk && sun && blk.itemSize === 4) for (let i = 0; i < blk.count; i++) if (sun.getW(i) > 0.1) blk.setW(i, 8 / 255);
             /* the bounce packed as the tiles have it (packBounce) */
             const bnc = g.getAttribute("bnc"), bamp = g.getAttribute("bamp");
             if (bnc && bamp) {

@@ -32,8 +32,9 @@ fire and campfire. Optional too: without it (`"anim"` missing from
 `viewer/js/anim.js`.
 
 `map.json` and every `index.json` carry the format number (`"format"`).
-The viewer refuses a map in a format it does not read and asks for a
-rebake.
+The baker writes 3, the viewer reads 2 and 3 (2 is the same data packed
+7-13% larger); a map in any other format it refuses and asks for a rebake.
+`prism map` bakes every region of an older map again, once.
 
 A world taller than the usual -64..319 (a datapack's dimension height) is
 baked as tall as its blocks go. Vertex positions are int16 in 1/64 block,

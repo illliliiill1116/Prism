@@ -176,6 +176,9 @@ void main() {
         farU.t.value = cellTmp[1].texture; farU.uAt.value.set(x * CELLS, CELL_Y + y * CELLS); farU.uStep.value.set(0, 1);
         drawFlat(reachMat, cells, x * CELLS, CELL_Y + y * CELLS, CELLS, CELLS);
     }
+    /* what the first frame draws with besides the regions' materials (warm.js): on its own, and in the scene */
+    app.warmMats = [farMat, reachMat];
+    app.warmInScene = [];
     aimLight();
     const stats = { draws: 0, shadows: 0 };
     /* the eye's shade, eased: two 1x1 targets in turn, each frame's from the last's */
@@ -192,6 +195,7 @@ void main() {
         vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }",
         fragmentShader: EYE_GLSL, depthTest: false, depthWrite: false,
     })));
+    app.warmMats.push(eyeScene.children[0].material);
     function renderEyeShade() {
         const now = performance.now();
         /* the first time it starts where it should be */

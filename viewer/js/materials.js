@@ -147,7 +147,7 @@ vec3 sway() {
 	vBend = vec3(0.0);
 	float b = floor(blk.a * 255.0 + 0.5), w = floor(b * 0.5) / 64.0; /* blocks up the plant */
 	bool leaf = abs(sun.a - ${LEAF_A.toFixed(4)}) < 0.02;
-	if (w <= 0.0 && b < 0.5 && !leaf) return vec3(0.0);
+	if (!leaf && (b < 0.5 || sun.a > 0.1)) return vec3(0.0); /* of what is no plant b is how wet it is (vWet) */
 	vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
 	if (leaf || w <= 0.0) return leafSway(p) / length(modelMatrix[0].xyz);
 	float ph = dot(p.xz, vec2(0.61, 0.43)), qh = dot(p.xz, vec2(-0.37, 0.83));
@@ -224,6 +224,7 @@ void main() {
 	}
 	gl_FragColor = vec4(g, dot(g.xy, g.xy));
 }`, depthTest: false, depthWrite: false });
+    if (RIPPLE > 0) app.warmMats.push(waveMat);
     /* the wave field at t seconds */
     function updateWaves(t) {
         if (!(RIPPLE > 0)) return;
@@ -340,7 +341,7 @@ uniform float uBlkGain;
 ${WAVE > 0 ? WAVE_GLSL : "vec3 sway() { return vec3(0.0); }\nfloat windLight() { return 1.0; }"}
 centroid varying vec3 vSunAdd, vSunFull, vLampAdd;
 varying vec3 vWPos, vEye;
-varying float vPlant, vLeaf, vLamp, vLampBaked; /* the lamplight's share; how much of it is baked here */
+varying float vPlant, vLeaf, vLamp, vLampBaked, vWet; /* the lamplight's share; how much of it is baked here; 1: under water */
 ${SUN_WIN_GLSL}`;
     /* Daylight drowns lamps out (uBlkGain), but only where there is some: in
      * a dim hall at noon, or at night, the walls within a few blocks of a
@@ -363,6 +364,7 @@ ${SUN_WIN_GLSL}`;
 	{ float wl = windLight(); vColor.rgb *= wl; vSunAdd *= wl; vSunFull *= wl; vLampAdd *= wl; }
 	vPlant = 1.0 - sun.a;
 	vLeaf = step(abs(sun.a - ${LEAF_A.toFixed(4)}), 0.02);
+	vWet = min(blk.a * 255.0 / 8.0, 1.0);
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
 	vEye = vWPos - cameraPosition;
 }`;
@@ -461,13 +463,15 @@ vec3 sunLight(vec3 sunIn) {
      * act as lenses, more so the deeper (1 / (1 + depth x curvature)), easing
      * back to plain light deep down. The sun's shadows down there wave with
      * them, the map read where the bent ray would have come from. Only where
-     * the near shadow map reaches. */
+     * the near shadow map reaches, and only under water (vWet), not on the dry
+     * ground the light reaches through a waterfall. */
     const CAUSTIC_GLSL = RIPPLE > 0 ? `uniform sampler2D tWater;
+varying float vWet;
 vec3 gShift = vec3(0.0);
 float caustic() {
 	/* not on plants: kelp lit up in patches read as glowing, and a kelp
 	   forest's layers each paid for it */
-	if (vPlant > 0.5) return 1.0;
+	if (vPlant > 0.5 || vWet < 0.01) return 1.0;
 	vec3 sw = (uShadowMat * vec4(vWPos, 1.0)).xyz * 0.5 + 0.5;
 	if (max(abs(sw.x - 0.5), abs(sw.y - 0.5)) >= 0.5) return 1.0;
 	/* the water map between its texels, of those that have water over this
@@ -482,7 +486,7 @@ float caustic() {
 	if (wn < 1e-4) return 1.0;
 	float wd = dot(w4, wk) / wn;
 	/* in at the edge of the water over it */
-	float win = smoothstep(0.0, 0.5, wn);
+	float win = smoothstep(0.0, 0.5, wn) * smoothstep(0.0, 0.5, vWet);
 	float fp = distance(cameraPosition, vWPos) * uPixK;
 	vec3 r = ripple((vWPos + uSun * wd).xz, vec2(fp, 0.0), vec2(0.0, fp)).xyz;
 	float d = min(wd, 8.0);
@@ -490,11 +494,21 @@ float caustic() {
 	gShift *= win;
 	return mix(1.0, clamp(1.0 / max(1.0 + d * 0.6 * r.z, 0.2), 0.0, 4.0), exp(-wd * 0.04) * win);
 }` : "float caustic() { return 1.0; }\nvec3 gShift = vec3(0.0);";
+    const litMats = new Set();
+    app.fullLight = false;
+    app.setFullLight = () => {
+        app.fullLight = true;
+        for (const m of litMats) m.needsUpdate = true;
+    };
     function patchLight(mat, shadowed, sunlit) {
         /* how much light falls here, for the exposure (GradeShader), in the
          * target's alpha past 1; where it blends, alpha is for that */
         const LIGHT_OUT = "#include <opaque_fragment>" + (mat.transparent ? "" :
             "\n\tif (gl_FragColor.a >= 1.0) gl_FragColor.a = 1.0 + min(max(lit.r, max(lit.g, lit.b)), 60.0);");
+        /* the plain program until the full one is compiled (warm.js) */
+        const plain = () => !shadowed || !(mat.userData.full ?? app.fullLight);
+        if (shadowed) { litMats.add(mat); mat.addEventListener("dispose", () => litMats.delete(mat)); }
+        mat.customProgramCacheKey = () => plain() + mat.onBeforeCompile.toString();
         mat.onBeforeCompile = sh => {
             centroidColor(sh);
             if (sunlit) sh.fragmentShader = sh.fragmentShader
@@ -503,7 +517,7 @@ float caustic() {
             patchFog(sh);
             Object.assign(sh.uniforms, rayU);
             if (sunlit) Object.assign(sh.uniforms, sunU, waveU, flameU, { uSun: { value: SUN_DIR } });
-            if (!shadowed) {
+            if (plain()) {
                 if (sunlit) sh.vertexShader = sh.vertexShader
                     .replace("#include <common>", "#include <common>\n" + SUN_VERT)
                     .replace("#include <begin_vertex>", "#include <begin_vertex>\n\ttransformed += sway();")
@@ -1170,7 +1184,7 @@ ${RIPPLE > 0 ? `	/* the top (flowing water's slopes too), seen from above: rippl
     /* What each material leaves in the [solid, plant, water] shadow maps: solid
      * geometry its sunward faces, cut-outs both sides past the alpha test
      * (plants, marked by _SUN alpha 0, in the plant map, the rest in the
-     * solid one), water its surface in the water map, glass nothing. The
+     * solid one), water its level surface in the water map, glass nothing. The
      * solid map's colour is 1 where
      * the nearest blocker is thin (_SUN alpha THIN_A: a fence, a post), whose
      * shadow the map draws further, to THIN_NEAR1; past that the bake takes
@@ -1233,11 +1247,18 @@ void main() {
             : [cutoutDepth(m, false), cutoutDepth(m, true), null]);
         return depthMats.get(m);
     }
-    /* the water map: its surface, either side */
+    /* the water map: its surface, either side, but not a fall's upright faces:
+     * all up one the light comes in at the same place of the ripples, which
+     * drew it out into long streaks on the bed behind */
     const waterDepthMat = new THREE.ShaderMaterial({
         side: THREE.DoubleSide,
-        vertexShader: "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-        fragmentShader: "void main() { gl_FragColor = vec4(0.0); }",
+        vertexShader: "varying vec3 vAt;\nvoid main() { vAt = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+        fragmentShader: `varying vec3 vAt;
+void main() {
+	vec3 n = cross(dFdx(vAt), dFdy(vAt));
+	if (n.y * n.y < 0.1 * dot(n, n)) discard;
+	gl_FragColor = vec4(0.0);
+}`,
     });
 
     Object.assign(app, { gradK, PLANT_FADE, RIPPLE, RIPPLE_LONG, RIPPLE_MOVE_PX, WAVE, WIND_LEAN, WAVE_FPS, depthMat, depthMats, linBlend, patchCutout, patchGlass, glassFilter, updateWaves,

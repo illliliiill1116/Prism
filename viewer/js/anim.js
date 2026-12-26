@@ -213,6 +213,10 @@ void main() {
 	gl_FragColor = vec4(col, a);
 	#include <colorspace_fragment>
 }`;
+    const spriteMats = () => [mkMat(FLAME_FS, FAR, { defines: { FLAME: 1 } }),
+                              mkMat(SMOKE_FS, FAR, { transparent: true, depthWrite: false }),
+                              mkMat(SMOKE_FS, FAR_SMOKE, { defines: { BIG: 1 }, transparent: true, depthWrite: false })];
+    app.warmInScene.push(...spriteMats());
     const quad = new THREE.PlaneGeometry(1, 1);
     function particles(points, mat, layer, order, each) {
         const at = [], look = [], more = [];
@@ -251,9 +255,7 @@ void main() {
             if (!byTile.has(k)) byTile.set(k, []);
             byTile.get(k).push(p);
         }
-        const mats = [mkMat(FLAME_FS, FAR, { defines: { FLAME: 1 } }),
-                      mkMat(SMOKE_FS, FAR, { transparent: true, depthWrite: false }),
-                      mkMat(SMOKE_FS, FAR_SMOKE, { defines: { BIG: 1 }, transparent: true, depthWrite: false })];
+        const mats = spriteMats();
         for (const m of mats) m.uniforms.tSprite.value = tex;
         const group = new THREE.Group(), meshes = [];
         group.position.set(region.x0, 0, region.z0);

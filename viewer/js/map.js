@@ -4,7 +4,7 @@
  * for, decoded off the frame by workers (tile-worker.js).
  */
 import * as THREE from "three";
-import { CS, FORMAT, TILES } from "./tile.js";
+import { CS, FORMATS, TILES } from "./tile.js";
 
 /* A worker's script must come from the page's own site: with the viewer on
    another (a CDN), the worker is a module of the page's that imports it. */
@@ -34,6 +34,12 @@ export function setupMap(app) {
     app.quadBudget = BUDGET_MAX;
     const L0_WEIGHT = 1.5;
     const LOADS = 6;            /* tile requests in flight */
+    /* What is in the view, VIEW_WIDE times as wide, is fetched first, then the
+     * rest in range: who moves about soon looks that way too (fetching it only
+     * then saved a walker next to nothing and showed the coarse level at every
+     * turn). */
+    const VIEW_WIDE = 1.3;
+    const FAR_TILE = { d: Infinity }; /* a merged mesh's */
     let quadIndex = null;       /* shared quad index pattern, grown as needed */
     function quadIndexFor(nq) {
         if (!quadIndex || quadIndex.count < nq * 6) {
@@ -45,8 +51,7 @@ export function setupMap(app) {
         }
         return quadIndex;
     }
-    function regionMaterials(url) {
-        const tex = new THREE.TextureLoader().load(url, requestDraw);
+    function regionMaterials(tex) {
         tex.flipY = false;
         tex.colorSpace = THREE.SRGBColorSpace;
         tex.magFilter = THREE.NearestFilter;
@@ -192,6 +197,7 @@ export function setupMap(app) {
             }
         for (const o of meshes) {
             o.visible = false;
+            o.userData.tile = t;
             t.region.group.add(o);
             shadowMeshes.set(o, depthMat(o.material));
         }
@@ -302,7 +308,7 @@ export function setupMap(app) {
                only ever comes with the atlas it was baked against (and from the
                same bake, with index.json's "ver"). */
             const m = await getJson(`${dir}/map.json`);
-            if (m.format !== FORMAT) throw new Error(stale(m.format));
+            if (!FORMATS.includes(m.format)) throw new Error(stale(m.format));
             app.map = { tiles: [], tilesVer: 0, regions: [], inflight: 0, loading: 0, wire: 0, inflated: 0, centre: new THREE.Vector3() };
             let w = 0;
             for (const r of m.regions) {
@@ -337,18 +343,18 @@ export function setupMap(app) {
             app.ready = "error: " + e;
         }
     }
-    const stale = f => `the map is in ${f ? "format " + f : "an older format"}, this viewer reads format ${FORMAT}: bake it again`;
+    const stale = f => `the map is in ${f ? "format " + f : "an older format"}, this viewer reads formats ${FORMATS.join(" and ")}: bake it again`;
     async function loadRegion(region) {
         region.state = "loading";
         app.map.loading++;
         try {
             const { base } = region;
             const idx = await getJson(`${base}/index.json`);
-            if (idx.format !== FORMAT) throw Object.assign(new Error(stale(idx.format)), { final: true });
+            if (!FORMATS.includes(idx.format)) throw Object.assign(new Error(stale(idx.format)), { final: true });
             region.ver = "?" + idx.ver;
             region.solid = idx.solid || 0; /* solid.bin's length, for walk.js; 0 baked before it */
             region.group = new THREE.Group();
-            region.mats = regionMaterials(`${base}/${idx.atlas}`);
+            region.mats = regionMaterials(new THREE.TextureLoader().load(`${base}/${idx.atlas}`, requestDraw));
             /* oy: the world y the vertices are from, for a world taller than int16 holds from 0 */
             region.group.position.set(idx.origin[0], idx.oy || 0, idx.origin[1]);
             region.group.scale.setScalar(1 / 64);
@@ -379,7 +385,7 @@ export function setupMap(app) {
             for (const t of byXZ.values()) if (!t.lod[2]) t.lod[2] = [];
             region.merged = mergedMeshes(decoded, region.mats);
             region.mergedOn = false;
-            for (const o of region.merged) { o.visible = false; layerOf(o); region.group.add(o); shadowMeshes.set(o, depthMat(o.material)); }
+            for (const o of region.merged) { o.visible = false; o.userData.tile = FAR_TILE; layerOf(o); region.group.add(o); shadowMeshes.set(o, depthMat(o.material)); }
             scene.add(region.group);
             app.map.tiles.push(...region.tiles);
             app.map.tilesVer++;
@@ -420,14 +426,25 @@ export function setupMap(app) {
         Object.assign(region, { state: "out", tiles: [], merged: [], mergedOn: false, group: null, mats: null, whole: null, mod: null,
                                 check: null, checked: 0 });
     }
-    /* Loads the regions in sight, nearest first, and frees those far past it;
-     * returns how many in sight are still to come. */
+    const wideFrustum = new THREE.Frustum(), wideM = new THREE.Matrix4(), wideBox = new THREE.Box3();
+    function aimWide() {
+        wideM.copy(camera.projectionMatrix);
+        for (let i = 0; i < 4; i++) { wideM.elements[i * 4] /= VIEW_WIDE; wideM.elements[i * 4 + 1] /= VIEW_WIDE; }
+        wideFrustum.setFromProjectionMatrix(wideM.multiply(camera.matrixWorldInverse));
+    }
+    /* d, what is out of the view after all that is in it */
+    function viewFirst(d, x0, y0, z0, x1, y1, z1) {
+        wideBox.min.set(x0, y0, z0); wideBox.max.set(x1, y1, z1);
+        return wideFrustum.intersectsBox(wideBox) ? d : d + 1e6;
+    }
+    /* Loads the regions in sight, those in the view first, then the nearest,
+     * and frees those far past it; returns how many in sight are still to come. */
     function updateRegions() {
         const cam = camera.position, near = scene.fog.far, wanted = [];
         for (const r of app.map.regions) {
             const dx = Math.max(r.x0 - cam.x, cam.x - r.x0 - 512, 0), dz = Math.max(r.z0 - cam.z, cam.z - r.z0 - 512, 0);
             const d = Math.hypot(dx, Math.max(cam.y - r.y1, r.y0 - cam.y, 0), dz);
-            if (r.state === "out" && d < near && !(r.retry > performance.now())) wanted.push([d, r]);
+            if (r.state === "out" && d < near && !(r.retry > performance.now())) wanted.push([viewFirst(d, r.x0, r.y0, r.z0, r.x0 + 512, r.y1, r.z0 + 512), r]);
             else if (r.state === "in" && d > near * LOD_DROP) unloadRegion(r);
         }
         wanted.sort((a, b) => a[0] - b[0]);
@@ -435,8 +452,10 @@ export function setupMap(app) {
         return wanted.length;
     }
     /* Each tile at the level its distance asks for, the nearest loaded one
-     * meanwhile; requests go out nearest first. */
+     * meanwhile; requests go out nearest first, those in the view before the rest. */
     function updateTiles() {
+        camera.updateMatrixWorld();
+        aimWide();
         const regionsDue = updateRegions();
         const cam = camera.position, now = performance.now();
         const want = [];
@@ -474,7 +493,8 @@ export function setupMap(app) {
             const lod = t.target;
             for (let l = 0; l < 2; l++)
                 if (t.lod[l] && (d > LOD_D[l] * LOD_DROP || (tight && l < lod))) { if (t.shown === l) t.shown = -1; dropMeshes(t, l); changed = true; }
-            if (lod < 2 && !t.lod[lod] && !t.want[lod] && t.quads[lod] && !(t.retry[lod] > now)) want.push([d, t, lod]);
+            if (lod < 2 && !t.lod[lod] && !t.want[lod] && t.quads[lod] && !(t.retry[lod] > now))
+                want.push([viewFirst(d, t.x - t.half, Math.min(-64, t.y0), t.z - t.half, t.x + t.half, t.y1, t.z + t.half), t, lod]);
             let s = -1;
             for (let l = lod; l >= 0 && s < 0; l--) if (t.lod[l]) s = l; /* finer, if still held */
             for (let l = lod + 1; l < 3 && s < 0; l++) if (t.lod[l]) s = l;
@@ -521,8 +541,8 @@ export function setupMap(app) {
         app.map.moving = swayNear() || rippleNear();
         info.textContent = `tiles: ${shown[0]} full, ${shown[1]} no plants, ${shown[2]} coarse; ${(quads * 2 / 1e6).toFixed(2)} M triangles` +
             `${app.quadBudget < BUDGET_MAX || WEAK ? ` (budget ${(app.quadBudget * 2 / 1e6).toFixed(1)} M)` : ""}; ${app.map.inflight} loading`;
-        app.map.settled = app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue;
-        app.ready = app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue ? true : app.ready === true ? true : false;
+        app.map.settled = app.fullLight && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue;
+        app.ready = app.fullLight && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue ? true : app.ready === true ? true : false;
     }
 
     /* whether a tile drawn with its plants (level 0) is in view within the
