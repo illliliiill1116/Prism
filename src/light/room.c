@@ -36,6 +36,13 @@ static size_t nbrick;
 static uint64_t *roofed; /* under one, by voxel */
 static float *day; /* by number */
 
+/* The columns it is worked out in, as room_fill has them of the grid (the
+ * second corner past the last): room_box and ROOM_REACH about it, as if
+ * walled in at the edge. */
+int room_box[4] = { INT_MIN, INT_MIN, INT_MAX, INT_MAX };
+static int bx0, bz0, bx1, bz1;
+static int in_grid(long long v) { return v < 0 ? 0 : v > GW ? GW : (int)v; }
+
 static inline int solid(int x, int y, int z) {
     if (!occ_at(x, y, z)) return 0;
     const state_t *s = &states[gget(x, y, z)];
@@ -43,8 +50,8 @@ static inline int solid(int x, int y, int z) {
 }
 /* -1 solid, -2 open to the sky, -3 under a roof but out of reach, else its number in day */
 static inline int32_t room_at(int x, int y, int z) {
+    if (x < bx0 || z < bz0 || x >= bx1 || z >= bz1 || y < 0) return -1;
     if (y >= grid_h) return -2;
-    if (x < 0 || z < 0 || x >= GW || z >= GW || y < 0) return -1;
     if (y > coltop[z * GW + x]) return -2;
     size_t i = gidx(x, y, z);
     if (!(roofed[i >> 6] >> (i & 63) & 1)) return solid(x, y, z) ? -1 : -2;
@@ -65,6 +72,11 @@ static void *grown(void *p, size_t n) {
 
 /* works out the day in every voxel of the window loaded (occ, coltop) */
 void room_fill(void) {
+    bx0 = in_grid((long long)room_box[0] - reg_x0 - ROOM_REACH);
+    bz0 = in_grid((long long)room_box[1] - reg_z0 - ROOM_REACH);
+    bx1 = in_grid((long long)room_box[2] - reg_x0 + ROOM_REACH + 1);
+    bz1 = in_grid((long long)room_box[3] - reg_z0 + ROOM_REACH + 1);
+    if (room_box[0] > room_box[2]) bx1 = bx0 = 0;
     double g = 1;
     for (int i = 0; i <= ROOM_LEVELS; i++, g *= 1.2115301825209805) room_u[i] = (float)((g - 1) * (double)ROOM_DIM);
     room_u[ROOM_LEVELS] = 1;
@@ -76,8 +88,8 @@ void room_fill(void) {
     free(roofed);
     roofed = calloc(((size_t)GW * GW * grid_h + 63) >> 6, sizeof *roofed);
     if (!roofed) { fprintf(stderr, "oom\n"); exit(1); }
-    for (int z = 0; z < GW; z++)
-        for (int x = 0; x < GW; x++)
+    for (int z = bz0; z < bz1; z++)
+        for (int x = bx0; x < bx1; x++)
             for (int y = coltop[z * GW + x], roof = y + ROOM_ROOF * 2; y >= 0; y--) {
                 if (roof - y <= ROOM_ROOF) { size_t i = gidx(x, y, z); roofed[i >> 6] |= 1ull << (i & 63); }
                 if (occ_at(x, y, z)) roof = y;
@@ -90,8 +102,8 @@ void room_fill(void) {
         if (n == cap) v = grown(v, (cap *= 2) * sizeof *v); \
         v[n] = (rvox_t){ (uint16_t)(X), (uint16_t)(Y), (uint16_t)(Z) }; \
         (*b)[(((Y) % RB) * RB + (Z) % RB) * RB + (X) % RB] = (int32_t)++n; } while (0)
-    for (int z = 0; z < GW; z++)
-        for (int x = 0; x < GW; x++) {
+    for (int z = bz0; z < bz1; z++)
+        for (int x = bx0; x < bx1; x++) {
             /* under a roof, next to the open */
             for (int y = coltop[z * GW + x]; y >= 0; y--) {
                 if (room_at(x, y, z) != -3) continue;

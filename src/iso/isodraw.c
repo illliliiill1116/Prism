@@ -697,6 +697,18 @@ static void quad_tex(const iso_t *I, const iq_t *q, const int tv[3], const float
     tex_at(I, u, v, tex);
 }
 
+/* White things in strong light, which would come out past white, eased back
+ * by that light (its brightest channel), all of a face alike, so that they
+ * keep their texture: as the viewer does (GradeShader, viewer/js/effects.js). */
+static void ease_white(float out[3], float light) {
+    float y = 0.9f * light;
+    if (y <= 0.75f) return;
+    float own = fmaxf(out[0], fmaxf(out[1], out[2])), tex = own / light;
+    float s = (0.75f + (y - 0.75f) / (1 + (y - 0.75f) / 0.5f)) / y;
+    s = 1 + (s - 1) * smoothstepf(0.45f, 0.75f, tex) * (1 - smoothstepf(1.0f, 1.4f, tex));
+    for (int c = 0; c < 3; c++) out[c] = (own + (out[c] - own) * (0.75f + 0.25f * s)) * s;
+}
+
 static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[3], float out[4]) {
     const iql_t *l = &I->ql[q->li];
     float dark[3] = { 0 }, lit[3] = { 0 }, s[3] = { 0 };
@@ -728,6 +740,7 @@ static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[
             out[c] = part + (full - part) * l->garea;
         }
     }
+    if (q->mat != MAT_BLEND) ease_white(out, fmaxf(lit[0] + lift * dark[0], fmaxf(lit[1] + lift * dark[1], lit[2] + lift * dark[2])));
     out[3] = tex[3];
 }
 

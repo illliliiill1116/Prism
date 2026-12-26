@@ -104,6 +104,11 @@ int cmd_iso(int argc, char **argv) {
             if (core[2] > x1) core[2] = x1;
             if (core[3] > z1) core[3] = z1;
             double a = now_s();
+            /* the core, and what its water looks down to behind it */
+            room_box[0] = core[0] - BACK * 16 > x0 ? core[0] - BACK * 16 : x0;
+            room_box[1] = core[1] - BACK * 16 > z0 ? core[1] - BACK * 16 : z0;
+            room_box[2] = core[2] + BACK * 16 < x1 ? core[2] + BACK * 16 : x1;
+            room_box[3] = core[3] + BACK * 16 < z1 ? core[3] + BACK * 16 : z1;
             canvas_t atlas;
             long lit, emitters;
             window_load(rdir, vx >= 0 ? cx - BACK : cx - 1, vz >= 0 ? cz - BACK : cz - 1, &atlas, &lit, &emitters);

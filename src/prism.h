@@ -412,6 +412,7 @@ float lamps_on_face(int x, int y, int z, int f);
 
 /* ---- light/room.c ---- */
 
+extern int room_box[4]; /* x0, z0, x1, z1, blocks: room_fill works out the light here only (all by default; x0 > x1, nowhere) */
 void room_fill(void);
 float room_day(const float p[3], const float n[3], int open);
 int room_ask(const int16_t P[3], const int n[3], int at[8][3], float w[8]);

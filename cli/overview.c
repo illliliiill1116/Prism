@@ -85,6 +85,8 @@ int cmd_overview(int argc, char **argv) {
     light_defer = 1;
     lc_bits = fc_bits = 21; /* a quarter's corners */
     set_bounce_rays(1);
+    room_box[0] = 1; /* none in rooms, which this small hardly show */
+    room_box[2] = 0;
     int failed = 0;
     for (int k = 0; k < n; k++) {
         double t0 = now_s();
