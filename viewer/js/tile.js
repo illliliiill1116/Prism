@@ -6,8 +6,8 @@
 export const CANOPY_A = 8, LEAF_ALPHA = 240;
 /* The map formats this viewer reads (prism's MAP_FORMAT; map.json and each
  * index.json say theirs) and the file a region's tiles are in. */
-export const FORMATS = [2, 3], TILES = "tiles.bin";
-/* An "M3TB" tile payload (prism's tile_payload says how it is packed) at
+export const FORMATS = [2, 3, 4], TILES = "tiles.bin";
+/* An "M3TD" tile payload (prism's tile_payload says how it is packed) at
  * byte off of buf, unpacked per material into its vertices: nq
  * quads, pos int16 x,y,z and the bounce (packBounce), uv uint16 u,v, col
  * COLOR_0 + _SUN + _SUNWIN + _BLK bytes, CS a vertex. Decoded first at CW
@@ -23,7 +23,7 @@ export const LIGHT = Object.fromEntries(Object.entries({
  * them of (prism's light_from_par, step for step): sky rays open (of 16)
  * + 32 x wet samples, block light and its colour (bcol at bi, / 255 x 2;
  * BLOCK_COL without), tint, the quad's shade, light through water and its
- * colour (wa, wc), no sun when its windows are empty. */
+ * colour (wa, wc), a room's daylight, no sun when its windows are empty. */
 /* prism's block_sat: a block light's colour (bytes at i, / 255 x 2)
    saturated by its strength b (doubles, as prism has them) */
 const LSAT_NEAR = 2.0, LSAT_FAR = 2.5;
@@ -33,7 +33,7 @@ function blockSat(bc, i, c, b) {
     const r = y + (v - y) * (LSAT_NEAR + (LSAT_FAR - LSAT_NEAR) * (1 - b));
     return r < 0 ? 0 : r;
 }
-export function lightFromPar(col, o, sky0, blk0, bcol, bi, tint, ti, shade, wa, wc, wi) {
+export function lightFromPar(col, o, sky0, blk0, bcol, bi, tint, ti, shade, wa, wc, wi, room) {
     const L = LIGHT, F = L.SKY_FLOOR;
     const sky = F + (1 - F) * (sky0 & 31) / 16, blk = blk0 / 255, sh = shade / 255 * L.ALBEDO;
     const wet = (sky0 >> 5) / 4, att = wa / 255;
@@ -43,7 +43,7 @@ export function lightFromPar(col, o, sky0, blk0, bcol, bi, tint, ti, shade, wa, 
         let l1 = base < L.LIGHT_MIN ? L.LIGHT_MIN : base > L.LIGHT_MAX ? L.LIGHT_MAX : base;
         let l0 = base + uc > L.LIGHT_MAX ? L.LIGHT_MAX : base + uc;
         let lb = bc * blk > L.BLOCK_MAX ? L.BLOCK_MAX : bc * blk;
-        l1 *= sh; l0 *= sh; lb *= sh;
+        l1 = (l1 + room) * sh; l0 = (l0 + room) * sh; lb *= sh;
         if (wet > 0) {
             const w = wc[wi + c] / 255, f = 1 - wet + att * (0.75 + 0.25 * w), g = (wet - att) * w * 0.22;
             l1 = l1 * f + g; l0 = l0 * f + g; lb = lb * f + g;
@@ -58,12 +58,77 @@ export function lightFromPar(col, o, sky0, blk0, bcol, bi, tint, ti, shade, wa, 
  * one): those in caves, houses and water only sway */
 const WIND_SKY = 4;
 export const AXES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+/* by an axis quad's dir (e1's of AXES x 6 + e2's), the one it faces (e2 x e1) */
+const WAY = Uint8Array.from({ length: 36 }, (_, d) => {
+    const a = d / 6 >> 1, b = d % 6 >> 1, neg = (d / 6 ^ d % 6) & 1;
+    return a === b ? 2 : (3 - a - b) * 2 + ((b + 1) % 3 === a ? neg : 1 - neg);
+});
+/* the most daylight a corner in a room has (prism's) */
+export const ROOM_MAX = 0.36;
+/* The daylight in a tile's rooms, by voxel (prism's rgrid_t says how it is packed): v each one's level, of
+ * ROOM_LEVELS, 128 more for a solid one, 64 for one that has none, with one more to the low side of each axis. */
+const ROOM_LEVELS = 48, ROOM_U = Float64Array.from({ length: 64 }, (_, i) => Math.min((10001 ** (i / ROOM_LEVELS) - 1) * 1e-4, 1));
+function roomGrid(buf, at) {
+    const [ox, oy, oz, nx, ny, nz] = new Int16Array(buf, at, 6), nb = nx * ny * nz, there = new Uint8Array(buf, at + 12, nb + 7 >> 3);
+    const sx = nx * 8 + 1, sxz = sx * (nz * 8 + 1), v = new Uint8Array(sxz * (ny * 8 + 1)).fill(64);
+    let n = 0;
+    for (let b = 0; b < nb; b++) n += there[b >> 3] >> (b & 7) & 1;
+    const solid = new Uint8Array(buf, at + 12 + there.length, n * 64), diff = new Uint8Array(buf, at + 12 + there.length + n * 64);
+    let is = 0, id = 0;
+    for (let b = 0; b < nb; b++) {
+        if (!(there[b >> 3] >> (b & 7) & 1)) continue;
+        const o = ((b / nx / nz | 0) * 8 + 1) * sxz + ((b / nx | 0) % nz * 8 + 1) * sx + b % nx * 8 + 1;
+        for (let r = 0; r < 64; r++) {
+            const s = solid[is++];
+            for (let x = 0, p = o + (r >> 3) * sxz + (r & 7) * sx; x < 8; x++, p++) {
+                /* the voxels before it, of which it is guessed (rgrid_guess) */
+                const a = v[p - 1], b = v[p - sx], c = v[p - sxz], A = a & 63, B = b & 63, C = c & 63;
+                let g;
+                if (!((a | b | c) & 64)) {
+                    const ab = v[p - 1 - sx], ac = v[p - 1 - sxz], bc = v[p - sx - sxz], abc = v[p - 1 - sx - sxz];
+                    if ((ab | ac | bc | abc) & 64) g = (A + B + C + 1) / 3 | 0;
+                    else {
+                        const lo = A < B ? A < C ? A : C : B < C ? B : C, hi = A > B ? A > C ? A : C : B > C ? B : C;
+                        g = A + B + C - (ab & 63) - (ac & 63) - (bc & 63) + (abc & 63);
+                        g = g < lo ? lo : g > hi ? hi : g;
+                    }
+                } else {
+                    let s = 0, m = 0;
+                    if (!(a & 64)) { s += A; m++; }
+                    if (!(b & 64)) { s += B; m++; }
+                    if (!(c & 64)) { s += C; m++; }
+                    g = m ? (s + (m >> 1)) / m | 0 : 0;
+                }
+                if (s >> x & 1) v[p] = 128 | g;
+                else { const d = diff[id++]; v[p] = g + (d & 1 ? -(d + 1 >> 1) : d >> 1); }
+            }
+        }
+    }
+    return { v, sx, sxz, ox, oy, oz };
+}
+/* what a corner has of it at P (from i on), facing AXES[way], open of the sky's 16 rays clear (prism's room_day) */
+const LN = 1 / Math.log(10001);
+function roomAt(g, P, i, way, open) {
+    const n = AXES[way], X = P[i] + n[0] * 32 - 32, Y = P[i + 1] + n[1] * 32 - 32, Z = P[i + 2] + n[2] * 32 - 32;
+    const fx = (X & 63) / 64, fy = (Y & 63) / 64, fz = (Z & 63) / 64;
+    const p = ((Y >> 6) - g.oy + 1) * g.sxz + ((Z >> 6) - g.oz + 1) * g.sx + (X >> 6) - g.ox + 1;
+    let sum = 0, of = 0, shut = 0;
+    for (let k = 0; k < 8; k++) {
+        const w = (k & 1 ? fx : 1 - fx) * (k & 2 ? fy : 1 - fy) * (k & 4 ? fz : 1 - fz);
+        if (w < 1e-3) continue;
+        const v = g.v[p + (k & 1) + (k & 2 ? g.sxz : 0) + (k & 4 ? g.sx : 0)];
+        if (v & 128) shut += w;
+        else { of += w; if (!(v & 64)) sum += w * ROOM_U[v]; }
+    }
+    return of > 0 ? ROOM_MAX * Math.log(1 + sum / of * 1e4) * LN * (1 - 0.5 * shut) * (1 - open / 8) : 0;
+}
 export function decodeTile(buf, off, cont) {
     const dv = new DataView(buf, off);
-    /* format 2's are M3TA: without the column uvi, hit and shade as they are */
+    /* format 2's are M3TA: without the column uvi, hit and shade as they are; 3's M3TB: without the daylight in rooms */
     const magic = dv.getUint32(0, true), old = magic === 0x4154334d;
-    if (!old && magic !== 0x4254334d) throw new Error("not an M3TB tile");
-    const ncol = old ? 22 : 23;
+    const rooms = magic === 0x4454334d;
+    if (!old && !rooms && magic !== 0x4254334d) throw new Error("not a tile");
+    const ncol = old ? 22 : rooms ? 25 : 23;
     const nq = [], cols = [];
     for (let m = 0; m < 4; m++) nq.push(dv.getUint32(4 + m * 4, true));
     let p = off + 20 + ncol * 4;
@@ -91,6 +156,8 @@ export function decodeTile(buf, off, cont) {
     const at = [-1, -1, -1, -1]; /* the corners' slots, where they have one */
     /* windows in 4ths, a second one in win2 when the first's start has 128 */
     const nWin = cols[9][1] >> 1, nWin2 = cols[17][1] >> 1, w4 = c => c === 64 ? 255 : c << 2;
+    const roomDay = rooms ? u8(23) : null, grid = !rooms ? null : cols[24][1] ? roomGrid(buf, cols[24][0]) : st && st.grid || null;
+    let iRoom = 0;
     let iWin2 = 0, iShade = 0, iSky = 0, iBq = 0, iTint = 0, iWa = 0, iBamp = 0, iBnc = 0, iPf = 0;
     let iWin = 0, x = st ? st.x : 0, y = st ? st.y : 0, z = st ? st.z : 0, q = 0, iDir = 0, iLen = 0, iEdge = 0, iUv = 0, iLit = 0, iEmit = 0, iBlk = 0;
     const out = [];
@@ -188,10 +255,14 @@ export function decodeTile(buf, off, cont) {
                         if (h & 32) { col[o + 12] = blks[iBlk++]; col[o + 13] = blks[iBlk++]; col[o + 14] = blks[iBlk++]; }
                     } else {
                         /* the sun's light also where the windows are empty: up close the shadow maps say what it reaches */
-                        const s0 = skys[iSky++];
-                        col[o + 15] = (s0 >> 5 || (s0 & 31) < WIND_SKY ? 0 : 2) | s0 >> 5 << 2;
+                        let s0 = skys[iSky++], room = 0;
+                        if (rooms) {
+                            if ((s0 & 31) > 16) { s0 -= 17; room = roomDay[iRoom++] / 128 * (grid ? 1 : 4); }
+                            else if ((s0 & 31) < 8) room = grid ? roomAt(grid, P, c * 3, dir < 0 || plant && !(h & 16) ? 2 : WAY[dir], s0 & 31) : ROOM_MAX * (1 - (s0 & 31) / 8);
+                        }
+                        col[o + 15] = (s0 >> 5 || (s0 & 31) < WIND_SKY ? 0 : 2) | s0 >> 5 << 2 | Math.min(7, Math.ceil(room / ROOM_MAX * 7)) << 5;
                         const bi = h & 32 ? 3 * iBq : 0;
-                        lightFromPar(col, o, s0, h & 32 ? bqs[iBq++] : 0, h & 32 ? bcols : null, bi, h & 64 ? tints : null, iTint, shade, s0 >> 5 ? watt[iWa] : 0, wcol, iWa * 3);
+                        lightFromPar(col, o, s0, h & 32 ? bqs[iBq++] : 0, h & 32 ? bcols : null, bi, h & 64 ? tints : null, iTint, shade, s0 >> 5 ? watt[iWa] : 0, wcol, iWa * 3, room);
                         if (h & 64) iTint += 3;
                         if (s0 >> 5) iWa++;
                     }
@@ -199,13 +270,13 @@ export function decodeTile(buf, off, cont) {
                 }
                 col[o + 3] = emit;
                 col[o + 7] = sunA;
-                /* for plantSway: 1 hangs from above, 2 out in the wind; of the rest 4 x how many of the corner's 4 samples are wet */
-                col[o + 15] = plant ? (col[o + 15] & 2) | (dir < 0 && h & 8 ? 1 : 0) : col[o + 15] & 28;
+                /* for plantSway: 1 hangs from above, 2 out in the wind; of the rest 4 x how many of the corner's 4 samples are wet + 32 x a room's daylight in 7ths */
+                col[o + 15] = plant ? (col[o + 15] & 2) | (dir < 0 && h & 8 ? 1 : 0) : col[o + 15] & 252;
             }
         }
         out.push({ n, pos, uv, col });
     }
-    if (cont) cont.state = { cap, kxz, kyd, val, x, y, z };
+    if (cont) cont.state = { cap, kxz, kyd, val, x, y, z, grid };
     return cont && cont.raw ? out : finishTile(out);
 }
 /* Decoded quads per material as the meshes want them. */
@@ -263,7 +334,7 @@ export function plantSway(n, pos, col) {
     const quads = [], hang = [], still = [];
     for (let i = 0; i < n; i++) {
         const hangs = col[i * 4 * CW + 15] & 1, windy = col[i * 4 * CW + 15] >> 1;
-        const plant = col[i * 4 * CW + 7] <= CANOPY_A; /* plants only (canopy ones too); what is not keeps 2 x its wet samples, for caustic() */
+        const plant = col[i * 4 * CW + 7] <= CANOPY_A; /* plants only (canopy ones too); what is not keeps 2 x its wet samples (caustic) + 16 x its room's daylight (the white balance) */
         for (let c = 0; c < 4; c++) col[(i * 4 + c) * CW + 15] = plant ? 0 : col[(i * 4 + c) * CW + 15] >> 1;
         if (!plant) continue;
         const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];

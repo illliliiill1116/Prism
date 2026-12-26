@@ -283,6 +283,7 @@ void window_load(const char *rdir, int c0x, int c0z, canvas_t *atlas, long *lit,
         }
     for (uint32_t i = 0; i < nbetex; i++) tex_slot(&betex[i].tex);
     *lit = propagate_sky();
+    room_fill();
     *emitters = propagate_block();
     *atlas = build_atlas();
     prepare_face_colors();

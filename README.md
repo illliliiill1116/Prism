@@ -190,7 +190,9 @@ place. Embedded, the same names are `createViewer`'s options.
 | `ao=` | Contact shade strength: the soft dark where things meet (0 = off, 1.1 = as it is) |
 | `glow=` | How bright light-giving blocks are (5) |
 | `shadow=0` | No live shadow maps, only the baked shadows |
-| `lampshadow=0` | No live shadows by lamplight; saves about 160 MB of graphics memory |
+| `lampshadow=0` | No live shadows or sheen by lamplight; saves about 160 MB of graphics memory |
+| `sheen=` | How much of the lamps' light the faces around them give back towards the eye (1, 0 = none) |
+| `awb=` | How far the white balance follows the lamps' colour in a room lit by them (0.38, 0 = not at all) |
 | `sunspeed=` | How fast the day goes by with **T**, in degrees a second (1: a day in 6 minutes) |
 | `pr=`, `budget=` | Fixed pixel ratio; most quads drawn, in millions (8; 2 on a phone or with 4 GB or less) |
 | `diag`, `diag&bench` | Diagnostics on screen; with `bench`, frame timings once the tiles are in |
@@ -260,6 +262,8 @@ models from the jar and bakes light at every quad corner:
 
 - **Sun:** where along its arc the sun is visible.
 - **Sky:** how much of the sky the corner sees.
+- **Rooms:** the daylight that comes in at doors and windows, spread through
+  the air inside, so rooms are not black by day.
 - **Block light:** rays to the light sources, so torches cast shadows. A faint
   tail reaches further than the game's light (up to 30 blocks).
 - **Bounce:** sunlight reflected off the lit faces around the corner.
@@ -268,7 +272,8 @@ The viewer then lights each corner for wherever the sun is. Within about 130
 blocks of the eye live shadow maps take over the sun's shadows, sharp close to
 what casts them and softer farther from it; beyond, the baked ones remain.
 The nearest 60 flames and lanterns cast live shadows too, up to 40 blocks from
-the eye.
+the eye, and show as a soft sheen on the faces around them. In a room lit by
+lamps the white balance goes some of the way to their colour, as eyes do.
 
 Each region is cut into 64-block tiles at three levels of detail:
 

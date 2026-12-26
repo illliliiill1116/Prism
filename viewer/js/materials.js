@@ -364,7 +364,7 @@ ${SUN_WIN_GLSL}`;
 	{ float wl = windLight(); vColor.rgb *= wl; vSunAdd *= wl; vSunFull *= wl; vLampAdd *= wl; }
 	vPlant = 1.0 - sun.a;
 	vLeaf = step(abs(sun.a - ${LEAF_A.toFixed(4)}), 0.02);
-	vWet = min(blk.a * 255.0 / 8.0, 1.0);
+	vWet = min(mod(floor(blk.a * 255.0 + 0.5), 16.0) / 8.0, 1.0);
 	vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
 	vEye = vWPos - cameraPosition;
 }`;
@@ -555,7 +555,7 @@ uniform float uCasTexel[4];
 ${LIFT_GLSL}
 float nearDiff(sampler2D map, vec2 uv, float z) { return (z - texture2D(map, uv).r) * ${SHADOW_RANGE}.0; }
 ${RIPPLE > 0 ? RIPPLE_GLSL : "uniform float uPixK;"}
-${app.LAMPS_ON ? app.LAMP_GLSL : "float lampLive() { return 1.0; }"}
+${app.LAMPS_ON ? app.LAMP_GLSL : "float gSheen = 0.0;\nfloat lampLive() { return 1.0; }"}
 ${CAUSTIC_GLSL}
 float nearHit(float diff, float bias) { return step(bias, diff) * (1.0 - smoothstep(${NEAR0.toFixed(2)}, ${NEAR1.toFixed(2)}, diff)); }
 /* a thin blocker's (see THIN_A) shadow is the map's to THIN_NEAR1, as the bake leaves it */
@@ -863,6 +863,18 @@ vec2 liveShadow() {
 	}
 	vec3 tex = diffuseColor.rgb;
 	diffuseColor.rgb *= lit * flicker();
+	if (${app.SHEEN > 0} && la.r + la.g + la.b > 0.0) {
+		/* some of the flames' light is taken off all over and given back where they are seen in the face: by how
+		   much of it falls there, so that what is dark stays so (light simply laid over was a haze), and the less
+		   the more there is, or the wall behind a torch burnt out */
+		float G = gSheen * 6.0, S = ${app.SHEEN.toFixed(3)} * G / (G + 1.0), m = max(lit.r, max(lit.g, lit.b));
+		vec3 lc = pow(la * 2.0, vec3(2.2));
+		lc = pow(max(lc / max(max(lc.r, max(lc.g, lc.b)), 1e-4), 0.03), vec3(0.85)); /* near the flame's own: the white balance moves it once more, and with no blue in it that went olive */
+		float q = 26.0 * vLamp * S / (1.0 + 0.5 * m + 0.6 * m * m); /* and never past a brightness that keeps the grain: right by a torch, along its wall, it went white */
+		vec3 back = mix(lit, lc * m, 0.35) * (q / (1.0 + 0.25 * q * m)), l0 = lit;
+		lit = lit * (1.0 - ${(0.23 * Math.min(app.SHEEN, 1)).toFixed(3)} * vLamp) + back;
+		diffuseColor.rgb += (tex * (lit - l0) + back * 0.05) * flicker();
+	}
 	${GLOW_ADD}`)
                 .replace("#include <opaque_fragment>", LIGHT_OUT);
         };

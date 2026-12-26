@@ -1,6 +1,6 @@
 /*
  * Post-processing, with FX on: the scene drawn in two parts, contact shade, light shafts,
- * depth of field, grading, bloom and tilt-shift.
+ * depth of field, white balance in lamp-lit rooms, grading, bloom and tilt-shift.
  *
  * Effects (the FX button, F key, ?fx=0/1; remembered per browser): colour
  * grading with a vignette (water excluded; ?sat= scales its saturation),
@@ -14,9 +14,10 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { Pass, FullScreenQuad } from "three/addons/postprocessing/Pass.js";
+import { ROOM_MAX } from "./tile.js";
 
 export function setupEffects(app) {
-    const { FOV_STD, RAYS, RAY_FAR, RAY_GLSL, camera, controls, q, rayU, renderer, scene, waterU } = app;
+    const { BLOCK_DAY, FOV_STD, RAYS, RAY_FAR, RAY_GLSL, camera, controls, q, rayU, renderer, scene, waterU } = app;
     /* ---- effects ---- */
 
     const FULLSCREEN_VS = `varying vec2 vUv;
@@ -72,11 +73,11 @@ void main() {
      * lamp with the exposure up) would come out past white: they are eased
      * back by that light, all of a face alike, so that it keeps its texture. */
     const GradeShader = {
-        uniforms: { tDiffuse: { value: null }, uAspect: { value: 1 }, uSat: { value: 1 }, uGain: { value: new THREE.Vector3(1, 1, 1) }, uExp: { value: 1 },
+        uniforms: { tDiffuse: { value: null }, uAspect: { value: 1 }, uSat: { value: 1 }, uGain: { value: new THREE.Vector3(1, 1, 1) }, tRoom: { value: null }, uRoom: { value: 0 }, uExp: { value: 1 },
                     uFrame: shotFrame },
         vertexShader: FULLSCREEN_VS,
-        fragmentShader: `uniform sampler2D tDiffuse;
-uniform float uAspect, uSat, uExp;
+        fragmentShader: `uniform sampler2D tDiffuse, tRoom;
+uniform float uAspect, uSat, uExp, uRoom;
 uniform vec3 uGain;
 uniform vec4 uFrame;
 varying vec2 vUv;
@@ -84,6 +85,17 @@ void main() {
 	vec4 t = texture2D(tDiffuse, vUv);
 	if (any(isnan(t))) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
 	vec3 lin = clamp(t.rgb * uGain, 0.0, 64.0);
+	if (uRoom > 0.5) {
+		/* in a lamp-lit room (room): what is as warm as the light goes all of the way from it, what is white or
+		   blue already (a candle, the day through a window) stays; all as bright as before */
+		vec3 g = texelFetch(tRoom, ivec2(0), 0).rgb;
+		if (g.b > 1.001 && lin.r > 0.0) {
+			vec2 x = lin.gb / lin.r;
+			vec3 v = vec3(lin.r, lin.r * max(x * g.gb / (1.0 + x * (g.gb - 1.0)), x));
+			const vec3 Y = vec3(0.2126, 0.7152, 0.0722);
+			lin = v * dot(lin, Y) / max(dot(v, Y), 1e-6);
+		}
+	}
 	float light = max(t.a - 1.0, 0.0), lit = 0.5 * light, own = max(lin.r, max(lin.g, lin.b));
 	float k = uExp / (1.0 + max(uExp - 1.0, 0.0) * min(max(lit, own - lit), 1.0)), y = 0.9 * light * k;
 	lin *= k;
@@ -108,9 +120,22 @@ void main() {
     };
 
     /* the scene's depth too, for ShaftPass */
-    const composerRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
-    composerRT.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
-    const composer = new EffectComposer(renderer, composerRT);
+    const sceneRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+    sceneRT.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    /* The passes after it, each over the whole picture, need no samples: they go
+     * to and fro between two plain targets, the first of them reading sceneRT. */
+    const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }));
+    composer.swapBuffers = function () {
+        this.readBuffer = this.writeBuffer;
+        this.writeBuffer = this.readBuffer === this.renderTarget1 ? this.renderTarget2 : this.renderTarget1;
+    };
+    /* f() draws into rt, which nothing reads before it is drawn into again: three
+     * puts its samples together after every render, and here need not */
+    const unresolved = (rt, f) => {
+        const n = rt.samples;
+        rt.samples = 0;
+        try { return f(); } finally { rt.samples = n; }
+    };
     /* The scene in two parts (see WATER_ABS): layer 0, then layer 1 (water,
      * glass) over it without clearing. Each render resolves the multisampled
      * target into its texture and depth texture, which the second part reads
@@ -156,22 +181,26 @@ void main() { float d = texture2D(t, vUv).r; gl_FragColor = vec4(uProj[3][2] / (
      * photo's tile what lies outside it comes from the whole view's depth. */
     const AO = q.has("ao") ? Number(q.get("ao")) : 1.1, AO_R = 0.6, AO_TAPS = 12;
     const contact = {
-        a: new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false }),
+        a: new THREE.WebGLRenderTarget(1, 1, { format: THREE.RGFormat, type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false }),
         b: new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false }),
         quad: new FullScreenQuad(null),
         find: new THREE.ShaderMaterial({
-            uniforms: { tDepth: { value: null }, uProj: { value: new THREE.Matrix4() }, uInv: { value: new THREE.Matrix4() },
+            uniforms: { tDepth: { value: null }, uProj: { value: new THREE.Matrix4() },
                         uWorld: { value: new THREE.Matrix3() }, uPx: { value: new THREE.Vector2() }, uK: { value: 1 },
                         uFrame: shotFrame, tFullZ: waterU.tFullZ, uProjFull: waterU.uProjFull, uFullOn: waterU.uFullOn },
             vertexShader: FULLSCREEN_VS,
             fragmentShader: `uniform sampler2D tDepth, tFullZ;
-uniform mat4 uProj, uInv, uProjFull;
+uniform mat4 uProj, uProjFull;
 uniform vec4 uFrame;
 uniform float uK, uFullOn;
 uniform mat3 uWorld;
 uniform vec2 uPx;
 varying vec2 vUv;
-vec3 at(vec2 uv) { vec4 p = uInv * vec4(vec3(uv, texture2D(tDepth, uv).r) * 2.0 - 1.0, 1.0); return p.xyz / p.w; }
+vec3 at(vec2 uv) {
+	vec3 p = vec3(uv, texture2D(tDepth, uv).r) * 2.0 - 1.0;
+	float z = -uProj[3][2] / (p.z + uProj[2][2]);
+	return vec3((p.xy + uProj[2].xy) * -z / vec2(uProj[0][0], uProj[1][1]), z);
+}
 vec3 around(vec2 uv) {
 	if (uFullOn < 0.5 || (uv == clamp(uv, 0.0, 1.0))) return at(uv);
 	uv = uFrame.xy + uv * uFrame.zw;
@@ -179,9 +208,10 @@ vec3 around(vec2 uv) {
 	return vec3((uv * 2.0 - 1.0) * -z / vec2(uProjFull[0][0], uProjFull[1][1]), z);
 }
 void main() {
-	gl_FragColor = vec4(1.0);
-	if (texture2D(tDepth, vUv).r >= 0.999999) return;
+	/* the shade, and for the blur how far off it is (below 0: marked) */
 	vec3 P = at(vUv);
+	gl_FragColor = vec4(1.0, -P.z, 0.0, 1.0);
+	if (texture2D(tDepth, vUv).r >= 0.999999) return;
 	/* its radius on screen; next to nothing where that is a pixel or two */
 	vec2 rad = vec2(uProj[0][0], uProj[1][1]) * ${AO_R.toFixed(3)} * 0.5 / -P.z;
 	float px = rad.y * uPx.y / uK, fade = smoothstep(2.0, 7.0, px);
@@ -194,7 +224,7 @@ void main() {
 	vec3 w = abs(uWorld * n);
 	float square = smoothstep(0.93, 0.98, max(w.x, max(w.y, w.z)));
 	/* a pixel on an edge has a normal of neither face: marked, for the blur to fill in */
-	if (square <= 0.0) { gl_FragColor.g = 0.0; return; }
+	if (square <= 0.0) { gl_FragColor.g = P.z; return; }
 	vec2 c = mod(floor(gl_FragCoord.xy), 4.0);
 	float turn = (c.x + 4.0 * mod(c.y + 2.0 * c.x, 4.0)) / 16.0, sum = 0.0;
 	for (int i = 0; i < ${AO_TAPS}; i++) {
@@ -204,26 +234,24 @@ void main() {
 		sum += max(vn, 0.0) / sqrt(vv + 1e-4) * max(1.0 - vv / ${(AO_R * AO_R).toFixed(4)}, 0.0);
 	}
 	float o = 1.0 - exp(-sum * ${(7 * AO / AO_TAPS).toFixed(4)});
-	gl_FragColor = vec4(1.0 - o * fade * square, 1.0, 1.0, 1.0);
+	gl_FragColor.r = 1.0 - o * fade * square;
 }`,
         }),
         /* the mean of the 4 x 4 pattern, of those at about its depth; a marked
          * pixel's from the rest where they are most of it (not among leaves) */
         blur: new THREE.ShaderMaterial({
-            uniforms: { tDepth: { value: null }, tAo: { value: null }, uPx: { value: new THREE.Vector2() }, uNF: { value: new THREE.Vector2() } },
+            uniforms: { tAo: { value: null } },
             vertexShader: FULLSCREEN_VS,
-            fragmentShader: `uniform sampler2D tDepth, tAo;
-uniform vec2 uPx, uNF;
-varying vec2 vUv;
-float z(vec2 uv) { return uNF.x * uNF.y / (uNF.y - texture2D(tDepth, uv).r * (uNF.y - uNF.x)); }
+            fragmentShader: `uniform highp sampler2D tAo;
 void main() {
-	float z0 = z(vUv), sum = 0.0, ws = 0.0, n = 0.0, tol = 0.03 + 0.012 * z0;
+	ivec2 c = ivec2(gl_FragCoord.xy), top = textureSize(tAo, 0) - 1;
+	float z0 = abs(texelFetch(tAo, c, 0).g), sum = 0.0, ws = 0.0, n = 0.0, tol = 0.03 + 0.012 * z0;
 	for (int y = -2; y < 2; y++)
 		for (int x = -2; x < 2; x++) {
-			vec2 uv = vUv + vec2(x, y) / uPx;
-			float w = max(1.0 - abs(z(uv) - z0) / tol, 0.0) + 1e-3;
-			vec2 t = texture2D(tAo, uv).rg;
-			sum += t.r * t.g * w; ws += t.g * w; n += t.g;
+			vec2 t = texelFetch(tAo, clamp(c + ivec2(x, y), ivec2(0), top), 0).rg;
+			if (t.g <= 0.0) continue;
+			float w = max(1.0 - abs(t.g - z0) / tol, 0.0) + 1e-3;
+			sum += t.r * w; ws += w; n += 1.0;
 		}
 	gl_FragColor = vec4(vec3(n < 8.0 ? 1.0 : sum / ws), 1.0);
 }`,
@@ -243,18 +271,17 @@ void main() {
             blending: THREE.CustomBlending, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor,
             blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
         }),
-        render(renderer, target) {
+        /* resolve: whether target is read next (else it is drawn into) */
+        render(renderer, target, resolve) {
             const w = target.width, h = target.height;
             this.a.setSize(w, h); this.b.setSize(w, h);
             const go = (m, to) => { this.quad.material = m; renderer.setRenderTarget(to); this.quad.render(renderer); };
             const f = this.find.uniforms, b = this.blur.uniforms;
-            f.tDepth.value = b.tDepth.value = target.depthTexture;
+            f.tDepth.value = target.depthTexture;
             f.uProj.value.copy(camera.projectionMatrix);
-            f.uInv.value.copy(camera.projectionMatrixInverse);
             f.uWorld.value.setFromMatrix4(camera.matrixWorld);
             f.uK.value = app.shot ? app.shot.k : 1;
-            f.uPx.value.set(w, h); b.uPx.value.set(w, h);
-            b.uNF.value.set(camera.near, camera.far);
+            f.uPx.value.set(w, h);
             b.tAo.value = this.a.texture;
             this.mul.uniforms.tAo.value = this.b.texture;
             this.mul.uniforms.tCol.value = target.texture;
@@ -262,7 +289,12 @@ void main() {
             go(this.blur, this.b);
             const ac = renderer.autoClear;
             renderer.autoClear = false;
-            go(this.mul, target);
+            if (resolve) go(this.mul, target);
+            else {
+                this.quad.material = this.mul;
+                renderer.setRenderTarget(target);
+                unresolved(target, () => this.quad.render(renderer));
+            }
             renderer.autoClear = ac;
         },
     };
@@ -278,9 +310,86 @@ void main() { gl_Position = glow > 0.0 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMa
         fragmentShader: "void main() { gl_FragColor = vec4(1.0); }",
         colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     });
+    /* What the eye does in a room lit by lamps (?awb= how far, 0 = not at all): it gets used to their colour, and
+     * white cloth is white again; under a torch all was one orange. What is round the eye is drawn small, a way of
+     * six at a time, whichever way it looks (or a turn of the head would change the colours): the solids near by,
+     * each with its lamplight's colour where little of the sky is seen, night or day. By how much of it all that
+     * is, the grade goes that share of the way from it, over some seconds. Daylight, dusk and lamps out of
+     * doors keep their colours. */
+    const AWB = q.has("awb") ? Number(q.get("awb")) : 0.38, AWB_TAU = 2.5, AWB_H = 20, AWB_W = 6 * AWB_H;
+    const half = { type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter };
+    const room = {
+        rt: Object.assign(new THREE.WebGLRenderTarget(AWB_W, AWB_H, half), { scissorTest: true }), cam: new THREE.PerspectiveCamera(90, 1, 0.1, 128),
+        now: [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { ...half, depthBuffer: false })), i: 0, last: 0, n: 0, face: 0, to: new THREE.Vector3(),
+        at: new THREE.Matrix4(), clear: new THREE.Color(), quad: new FullScreenQuad(null),
+        see: new THREE.ShaderMaterial({
+            uniforms: { uSkyCol: app.sunU.uSkyCol }, vertexShader: `attribute vec4 blk;
+attribute vec3 color;
+uniform vec3 uSkyCol;
+varying vec4 vL;
+void main() {
+	vec3 sky = color - ${BLOCK_DAY.toFixed(2)} * blk.rgb, l = pow(blk.rgb * 2.0, vec3(2.2));
+	/* a room's daylight is not the open sky: it only takes from the lamps' share, by day */
+	float room = floor(floor(blk.a * 255.0 + 0.5) / 16.0) / 7.0 * ${ROOM_MAX.toFixed(2)};
+	float m = max(l.r, max(l.g, l.b)), w = m / (m + 0.06 + 2.0 * pow(room * 0.88 * uSkyCol.g, 2.2))
+		* (1.0 - smoothstep(0.10, 0.15, max(sky.r, max(sky.g, sky.b)) - room * 0.44));
+	vL = vec4(l / max(m, 1e-3) * w, w);
+	gl_Position = projectionMatrix * (modelViewMatrix * vec4(position, 1.0));
+}`,
+            fragmentShader: "varying vec4 vL;\nvoid main() { gl_FragColor = vL; }",
+        }),
+        ease: new THREE.ShaderMaterial({
+            uniforms: { t: { value: null }, tPrev: { value: null }, uK: { value: 1 } }, vertexShader: FULLSCREEN_VS,
+            fragmentShader: `uniform sampler2D t, tPrev;
+uniform float uK;
+void main() {
+	vec4 sum = vec4(0.0);
+	for (int y = 0; y < ${AWB_H}; y++) for (int x = 0; x < ${AWB_W}; x++) sum += texelFetch(t, ivec2(x, y), 0);
+	/* how much more green and blue there should be to the red: warm light only (soul fire keeps its blue) */
+	vec3 g = vec3(1.0);
+	if (sum.a > 0.5) {
+		vec3 h = sum.rgb / sum.a;
+		h = clamp(h / max(h.r, 1e-3), 0.05, 1.0);
+		g = mix(g, pow(h, vec3(-${AWB.toFixed(3)})), smoothstep(0.22, 0.60, sum.a / ${(AWB_W * AWB_H).toFixed(1)}));
+	}
+	gl_FragColor = vec4(mix(texelFetch(tPrev, ivec2(0), 0).rgb, g, uK), 1.0);
+}`,
+        }),
+        /* draw(): what draws the near solids with a material */
+        update(renderer, draw) {
+            const now = performance.now(), moved = !this.at.equals(camera.matrixWorld);
+            if (moved) { this.at.copy(camera.matrixWorld); app.eyeSettle = Math.max(app.eyeSettle, now + 4000 * AWB_TAU); }
+            if (this.last && this.n++ % 3) return; /* one frame in three */
+            const a = renderer.getClearAlpha(), ac = renderer.autoClear;
+            renderer.getClearColor(this.clear);
+            renderer.setClearColor(0, 0); renderer.autoClear = true;
+            this.cam.position.copy(camera.position);
+            /* all six the first time */
+            for (let k = this.last ? 1 : 6; k > 0; k--) {
+                const f = this.face = (this.face + 1) % 6, up = f === 2 || f === 3;
+                this.cam.up.set(0, up ? 0 : 1, up ? 1 : 0);
+                this.to.copy(camera.position).setComponent(f >> 1, camera.position.getComponent(f >> 1) + (f & 1 ? -1 : 1));
+                this.cam.lookAt(this.to); this.cam.updateMatrixWorld();
+                this.rt.viewport.set(f * AWB_H, 0, AWB_H, AWB_H); this.rt.scissor.copy(this.rt.viewport);
+                renderer.setRenderTarget(this.rt);
+                if (!draw(this.see, this.cam)) renderer.clear();
+            }
+            renderer.setClearColor(this.clear, a);
+            const u = this.ease.uniforms;
+            u.t.value = this.rt.texture; u.tPrev.value = this.now[this.i].texture;
+            /* the first time it starts where it should be */
+            u.uK.value = this.last ? 1 - Math.exp(-Math.min(now - this.last, 250) / 1000 / AWB_TAU) : 1;
+            this.last = now;
+            this.i ^= 1;
+            this.quad.material = this.ease;
+            renderer.setRenderTarget(this.now[this.i]); this.quad.render(renderer);
+            renderer.autoClear = ac;
+            grade.uniforms.tRoom.value = this.now[this.i].texture;
+        },
+    };
     class SplitRenderPass extends Pass {
-        constructor() { super(); this.needsSwap = false; this.solidFar = 96; }
-        solids(renderer) {
+        constructor() { super(); this.needsSwap = false; this.solidFar = 96; this.seen = new THREE.Frustum(); this.vp = new THREE.Matrix4(); }
+        solids(renderer, mat = solidMat, cam = camera) {
             let n = 0;
             for (const [o] of app.shadowMeshes) {
                 if (o.material.name !== "OPAQUE") continue;
@@ -288,21 +397,35 @@ void main() { gl_Position = glow > 0.0 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMa
                 if (o.visible && (!t || t.d < this.solidFar)) { o.layers.enable(LAYER_SOLID); n++; } else o.layers.disable(LAYER_SOLID);
             }
             if (!n) return false;
-            camera.layers.set(LAYER_SOLID);
-            scene.overrideMaterial = solidMat;
-            renderer.render(scene, camera);
+            cam.layers.set(LAYER_SOLID);
+            scene.overrideMaterial = mat;
+            renderer.render(scene, cam);
             scene.overrideMaterial = null;
             return true;
         }
-        render(renderer, writeBuffer, readBuffer) {
+        setSize(w, h) { sceneRT.setSize(w, h); }
+        /* which of the layers drawn over the scene have anything in view, a bit each */
+        over() {
+            let has = 0;
+            this.seen.setFromProjectionMatrix(this.vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+            scene.traverseVisible(o => {
+                const m = o.layers.mask & (1 << LAYER_OVER | 1 << LAYER_FILTER);
+                if (m & ~has && o.geometry && (!o.frustumCulled || this.seen.intersectsObject(o))) has |= m;
+            });
+            return has;
+        }
+        render(renderer) {
+            const readBuffer = composer.readBuffer = sceneRT; /* what the next pass reads */
+            if (AWB > 0 && !app.shot) room.update(renderer, (m, cam) => this.solids(renderer, m, cam));
             renderer.setRenderTarget(readBuffer);
-            const drawn = this.solids(renderer), clear = renderer.autoClear;
+            const drawn = unresolved(readBuffer, () => this.solids(renderer)), clear = renderer.autoClear;
             camera.layers.set(0);
             camera.layers.enable(LAYER_FLAME);
             if (drawn) renderer.autoClear = false;
             renderer.render(scene, camera);
             renderer.autoClear = clear;
-            if (AO > 0) contact.render(renderer, readBuffer);
+            const over = this.over();
+            if (AO > 0) contact.render(renderer, readBuffer, !over || shotGrab.want || over >> LAYER_OVER & 1);
             if (shotGrab.want) { shotGrab.take(renderer, readBuffer); renderer.setRenderTarget(readBuffer); }
             waterU.tScene.value = readBuffer.texture;
             waterU.tSceneDepth.value = dofDepth.value = readBuffer.depthTexture;
@@ -311,7 +434,7 @@ void main() { gl_Position = glow > 0.0 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMa
             renderer.autoClear = false;
             camera.layers.set(LAYER_OVER);
             camera.layers.enable(LAYER_FILTER);
-            renderer.render(scene, camera);
+            if (over) renderer.render(scene, camera);
             renderer.autoClear = ac;
             camera.layers.enableAll();
             waterU.uSceneOn.value = 0;
@@ -539,6 +662,7 @@ void main() {
     composer.addPass(dofPass);
     const grade = new ShaderPass(GradeShader);
     grade.uniforms.uSat.value = q.has("sat") ? Number(q.get("sat")) : 0.8;
+    grade.uniforms.uRoom.value = AWB > 0 ? 1 : 0;
     composer.addPass(grade);
     const bloom = new UnrealBloomPass(new THREE.Vector2(app.width, app.height), 0.4, 0.5, 0.85);
     if (q.has("bloom")) bloom.strength = Number(q.get("bloom"));
@@ -636,6 +760,7 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
     /* the passes' materials, wherever each keeps its own */
     const matsIn = o => Object.values(o).flatMap(v => (Array.isArray(v) ? v : [v])).filter(v => v && v.isMaterial);
     app.warmInScene.push(solidMat);
+    if (AWB > 0) { app.warmInScene.push(room.see); app.warmMats.push(room.ease); }
     for (const o of [contact, ...composer.passes]) app.warmMats.push(...(o.isMaterial ? [o] : matsIn(o)));
 
     app.fx = !q.has("fx") || q.get("fx") !== "0";
@@ -665,6 +790,6 @@ void main() { gl_FragColor = texture2D(t, uFrame.xy + vUv * uFrame.zw); }`,
     }
     app.on(app.keys, "keydown", e => { if (e.code === "KeyF" && !e.ctrlKey && !e.metaKey && !e.altKey) setFx(!app.fx); });
 
-    Object.assign(app, { DOF_MAX, LAYER_FILTER, LAYER_FLAME, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, setFx, shaftPass, shotBloom,
+    Object.assign(app, { DOF_MAX, LAYER_FILTER, LAYER_FLAME, LAYER_OVER, bloom, bloomView, composer, dofPass, fitTilt, grade, sceneRT, setFx, shaftPass, shotBloom,
                        shotFrame, shotGrab, sizeEffects, tiltH, tiltV });
 }

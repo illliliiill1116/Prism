@@ -7,13 +7,14 @@
  * (anim.js) six depth maps are drawn, a tile each of one texture, and kept
  * till what is shown changes; the shader takes what a hidden flame gives
  * back out of the baked light, and where it is seen makes up for the bake's
- * blur (LAMP_GLSL). ?lampshadow=0 turns it off.
+ * blur (LAMP_GLSL). ?lampshadow=0 turns it off, and with it the sheen, the
+ * flames' light given back by what they stand before (?sheen= its strength).
  */
 import * as THREE from "three";
 
 export function setupLamps(app) {
     const { cells, drawFlat, flatMat, q, renderer, scene, sky, shadowMeshes, camera, stats } = app;
-    const LAMPS = 60, TILE = 384, COLS = 3, REACH = 40, CELL = 4, CELLS = TILE / CELL, WIDE = 6, FOV = 1.2, NEAR = 0.1, FAR = 16, A_FRAME = 1;
+    const LAMPS = 60, TILE = 384, COLS = 3, REACH = 40, NEAR_CELL = 4, NEAR_N = 30, CELL = 4, CELLS = TILE / CELL, WIDE = 6, FOV = 1.2, NEAR = 0.1, FAR = 16, A_FRAME = 1;
     /* off where the maps' texture (6 x COLS by LAMPS / COLS tiles) or the lamps' uniforms might not fit */
     const caps = renderer.capabilities;
     const ON = app.shadowOn && q.get("lampshadow") !== "0" && caps.maxTextureSize >= LAMPS / COLS * TILE && caps.maxFragmentUniforms >= 512;
@@ -32,9 +33,35 @@ export function setupLamps(app) {
     cellRT.scissorTest = true;
     const lampU = {
         tLamp: { value: rt.depthTexture }, uLamps: { value: 0 },
+        /* for the lists of lamps by cell (fillNear): the grid's corner, from the eye; which lamps count, a bit each */
+        uLampNear: { value: new THREE.Vector3() }, uLampIn: { value: new THREE.Vector2() },
         uLampAt: { value: vec4s() },   /* from the eye; w its level, and 16 x its place in the texture */
         uLampMid: { value: vec4s() },  /* its block's middle, whence the bake has its distance; w how far it counts */
     };
+    /* Which lamps reach into each NEAR_CELL-block cell round the eye, a bit each (two texels a cell), so that a
+     * pixel asks only those; beside the maps' cells in their texture, as there is no room for one more. */
+    const NEAR_ROW = 24, nearAt = new THREE.Vector2(2 * app.CELLS, app.CELL_Y);
+    const nearBits = new Uint32Array(NEAR_ROW * 2 * NEAR_N * Math.ceil(NEAR_N / NEAR_ROW) * NEAR_N);
+    const nearTex = new THREE.DataTexture(new Uint8Array(nearBits.buffer), NEAR_ROW * 2 * NEAR_N, Math.ceil(NEAR_N / NEAR_ROW) * NEAR_N);
+    let nearKey = "";
+    if (ON) { renderer.setRenderTarget(cells); renderer.setRenderTarget(null); } /* made now: the lists may be the first thing written to it */
+    /* list's lamps by the cells they reach, when they or the eye's cell have changed */
+    function fillNear(list, e) {
+        const S = NEAR_CELL, N = NEAR_N, o = [e.x, e.y, e.z].map(v => Math.floor(v / S) - N / 2);
+        lampU.uLampNear.value.set(o[0] * S - e.x, o[1] * S - e.y, o[2] * S - e.z);
+        const key = o + ";" + list.map(l => l.slot + ":" + l.key).join(";");
+        if (key === nearKey) return;
+        nearKey = key;
+        nearBits.fill(0);
+        for (const l of list) {
+            const c = [l.cx, l.cy, l.cz], r = LEVEL[l.kind] + 0.05, w = l.slot >> 5, bit = 1 << (l.slot & 31);
+            const lo = c.map((v, a) => Math.max(0, Math.floor((v - r) / S) - o[a])), hi = c.map((v, a) => Math.min(N - 1, Math.floor((v + r) / S) - o[a]));
+            const off = (a, i) => { const p = (i + o[a]) * S; return Math.max(p - c[a], c[a] - p - S, 0) ** 2; };
+            for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) for (let x = lo[0]; x <= hi[0]; x++)
+                if (off(0, x) + off(1, y) + off(2, z) < r * r) nearBits[(Math.floor(y / NEAR_ROW) * N + z) * nearTex.image.width + (y % NEAR_ROW) * 2 * N + x * 2 + w] |= bit;
+        }
+        renderer.copyTextureToTexture(nearAt, nearTex, cells.texture);
+    }
     const slots = Array.from({ length: LAMPS }, () => ({ key: "", ver: -1, near: "" }));
     let ver = 0;
     app.lampsStale = () => { ver++; };
@@ -200,22 +227,40 @@ void main() {
         }
         frustum.setFromProjectionMatrix(vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
         let k = 0;
+        const on = [0, 0];
         for (const l of list) {
             ball.center.set(l.cx, l.cy, l.cz);
             if (l.fresh || l.w <= 0 || !frustum.intersectsSphere(ball)) continue; /* lights nothing in view */
-            lampU.uLampAt.value[k].set(l.px - e.x, l.py - e.y, l.pz - e.z, LEVEL[l.kind] + 16 * l.slot);
-            lampU.uLampMid.value[k].set(l.cx - e.x, l.cy - e.y, l.cz - e.z, l.w);
+            lampU.uLampAt.value[l.slot].set(l.px - e.x, l.py - e.y, l.pz - e.z, LEVEL[l.kind] + 16 * l.slot);
+            lampU.uLampMid.value[l.slot].set(l.cx - e.x, l.cy - e.y, l.cz - e.z, l.w);
+            on[l.slot >> 5] |= 1 << (l.slot & 31);
             k++;
         }
         lampU.uLamps.value = k;
+        lampU.uLampIn.value.set(on[0] >>> 0, on[1] >>> 0);
+        if (k) fillNear(list, e);
     }
     /* How much of the lamplight baked here is left, over it (b): by the maps
      * in place of the bake where one of these flames gives it. The bake's sum
      * is 1 - (1 - a)(1 - b)..., so a flame's part comes out by dividing. */
+    /* The sheen (?sheen= its strength, 0 = none): every face gives some of a flame's light back towards where the eye
+     * would see the flame in it, spread as wide as off a floor of worn boards, more at a slant; none in a shadow. The
+     * same for every block: which ones ought to shine is not for the viewer to say. */
+    const SHEEN = !ON ? 0 : q.has("sheen") ? Number(q.get("sheen")) : 1, ROUGH = 0.3;
     const LAMP_GLSL = `uniform highp sampler2D tLamp;
 uniform int uLamps;
+uniform uvec2 uLampIn;
+uniform vec3 uLampNear;
 uniform vec4 uLampAt[${LAMPS}], uLampMid[${LAMPS}];
 varying float vLampBaked;
+float gSheen = 0.0;
+/* the flame at l off a face, seen from the eye (both from vEye) */
+float sheen(vec3 N, vec3 l) {
+	vec3 L = normalize(l), V = normalize(-vEye), H = normalize(L + V);
+	float nh = max(dot(N, H), 0.0), vh = max(dot(V, H), 0.0), A = ${(ROUGH * ROUGH).toFixed(5)};
+	float g = A / (nh * nh * (A - 1.0) + 1.0);
+	return max(g * g - 0.03, 0.0) * (0.14 + 0.86 * pow(1.0 - vh, 3.0)) * smoothstep(0.0, 0.25, dot(N, L));
+}
 /* what the map has at uv on the face f, along the face's axis */
 float lampZ(ivec2 f, vec2 uv) {
 	float z = texelFetch(tLamp, ivec2(clamp((uv * ${(0.5 / FOV).toFixed(5)} + 0.5) * ${TILE}.0, 0.0, ${TILE - 1}.0)) + f, 0).r;
@@ -289,6 +334,7 @@ float lampHid(int i, vec3 p, vec3 N) {
 	}
 	return hid / w;
 }
+uint bits(vec4 t) { uvec4 b = uvec4(t * 255.0 + 0.5); return b.r | b.g << 8 | b.b << 16 | b.a << 24; }
 float lvlCurve(float l) { return l / (4.0 - 3.0 * l); }
 float lampLive() {
 	vec3 X = dFdx(vEye), Y = dFdy(vEye), N = cross(X, Y);
@@ -301,8 +347,18 @@ float lampLive() {
 	/* the lamps that give the most here, in order; the first left out is where the others fade to */
 	float most[7]; int who[7];
 	for (int k = 0; k < 7; k++) { most[k] = 0.0; who[k] = 0; }
-	for (int i = 0; i < ${LAMPS}; i++) {
-		if (i >= uLamps) break;
+	ivec3 cell = ivec3(floor((vEye - uLampNear) * ${(1 / NEAR_CELL).toFixed(4)}));
+	if (any(lessThan(cell, ivec3(0))) || any(greaterThan(cell, ivec3(${NEAR_N - 1})))) return 1.0;
+	ivec2 list = ivec2(${2 * app.CELLS} + cell.y % ${NEAR_ROW} * ${2 * NEAR_N} + cell.x * 2, ${app.CELL_Y} + cell.y / ${NEAR_ROW} * ${NEAR_N} + cell.z);
+	uvec2 near = uvec2(bits(texelFetch(tCells, list, 0)), bits(texelFetch(tCells, list + ivec2(1, 0), 0))) & uLampIn;
+	for (int j = 0; j < ${LAMPS}; j++) {
+		/* the lowest bit left, by the exponent it has as a float */
+		bool second = near.x == 0u;
+		uint left = second ? near.y : near.x;
+		if (left == 0u) break;
+		uint bit = left & (~left + 1u);
+		if (second) near.y ^= bit; else near.x ^= bit;
+		int i = (floatBitsToInt(float(bit)) >> 23) - 127 + (second ? 32 : 0);
 		vec3 d = uLampMid[i].xyz - vEye;
 		float D = dot(d, d), e = mod(uLampAt[i].w, 16.0);
 		if (D >= e * e) continue;
@@ -319,14 +375,16 @@ float lampLive() {
 		if (a <= 0.0) continue;
 		all *= 1.0 - a;
 		int at = i;
-		for (int k = 0; k < 7; k++) if (a > most[k]) { float b = most[k]; int c = who[k]; most[k] = a; who[k] = at; a = b; at = c; }
+		if (a > most[6]) for (int k = 0; k < 7; k++) if (a > most[k]) { float b = most[k]; int c = who[k]; most[k] = a; who[k] = at; a = b; at = c; }
 	}
 	seen = all;
 	for (int k = 0; k < 6; k++) {
 		float a = most[k];
 		if (a <= 0.0) break;
-		float hid = lampHid(who[k], vEye, N) * smoothstep(0.0, 0.12, (a - most[6]) / a);
+		float kept = smoothstep(0.0, 0.12, (a - most[6]) / a), dim = lampHid(who[k], vEye, N), hid = dim * kept;
 		seen *= (1.0 - a * (1.0 - hid)) / (1.0 - a);
+		if (${SHEEN > 0}) gSheen += lvlCurve(clamp((mod(uLampAt[who[k]].w, 16.0) - length(uLampMid[who[k]].xyz - vEye)) / 15.0, 0.0, 1.0)) * uLampMid[who[k]].w * (1.0 - dim) * kept *
+			smoothstep(0.03, 0.12, a) * sheen(N, uLampAt[who[k]].xyz - vEye);
 	}
 	if (all > 0.999) return 1.0;
 	/* light bounced into the shadow, as baked */
@@ -335,5 +393,5 @@ float lampLive() {
 	/* not much more than baked (a room behind a wall has none of it), nor black: a lit room's walls give some back */
 	return clamp(now, base * 0.35, base * 1.12 + 0.004) / base;
 }`;
-    Object.assign(app, { LAMPS, lampMat, lampU, LAMP_GLSL, LAMPS_ON: ON, renderLamps });
+    Object.assign(app, { SHEEN, LAMPS, lampMat, lampU, LAMP_GLSL, LAMPS_ON: ON, renderLamps });
 }

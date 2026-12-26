@@ -48,7 +48,7 @@ int light_defer;
  * and _BAMP in C, the light's parts in R (if any); lit as facing nl, a leaf face
  * if leaf, its tint T (sRGB). */
 static void light_vertex(uint8_t *C, uint8_t *R, const float bp[3], const float nl[3], int leaf, const float T[3]) {
-    float L[5][3], B[BOUNCE_ANGLES][3];
+    float L[6][3], B[BOUNCE_ANGLES][3];
     uint8_t swin[4], bcol[3];
     int nwin = corner_light(bp, nl, leaf, L, swin, B, bcol);
     for (int c = 0; c < 3; c++) {
@@ -87,6 +87,7 @@ static void light_vertex(uint8_t *C, uint8_t *R, const float bp[3], const float 
     R[6] = (uint8_t)lrintf(L[3][2] * 255);
     for (int c = 0; c < 3; c++) R[7 + c] = (uint8_t)lrintf(L[4][c] * 255);
     memcpy(R + 10, bcol, 3);
+    R[13] = (uint8_t)lrintf(L[5][0] * (float)ROOM_Q);
 }
 
 static const float UP[3] = { 0, 1, 0 };

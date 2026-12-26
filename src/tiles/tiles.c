@@ -3,7 +3,7 @@
  * all of a region in one file (write_tiles). */
 #include "prism.h"
 
-/* One tile's quads, "M3TB" (a level part starts from the encoder's state
+/* One tile's quads, "M3TD" (a level part starts from the encoder's state
  * at the end of its shared part, see pack_level_tiles): u32 quads per material (x MAT_COUNT), u32 byte
  * length of each column (x TC_COUNT), then the columns, each padded to 4
  * bytes. The viewer unpacks them, losslessly, into the vertices the glb
@@ -36,7 +36,9 @@
  * mode bit 2, rgb _SUN) and with hit bit 5 blk (rgb _BLK); else what bake()
  * made them of, which the viewer works out as light_from_par does (each
  * byte within 1 of the original, or the quad goes raw): sky u8, rays open
- * + 32 x wet samples; with bit 5 bq u8, block light x 255, and bcol rgb, its
+ * + 32 x wet samples, + 17 where the daylight of a room there is not what
+ * the grid says (room_by_grid) but in room u8, x ROOM_Q (level 2, which has
+ * no grid: / 4); with bit 5 bq u8, block light x 255, and bcol rgb, its
  * colour x BCOL_Q (/ 255 x 2 as the viewer has it); with bit 6 tint
  * rgb; with wet samples watt u8 and wcol rgb, the water's light through and
  * colour. Then, unless mode bit 2:
@@ -47,16 +49,201 @@
  * and last bamp u8, _BAMP's first byte, and when it is not 0 bnc rgb, _BNC.
  * A plant's quad (mode bit 3, not a leaf) has pflag u8: bit 0, level 1
  * draws the plant too (plant_far), so the viewer does not fade it out.
+ * Last grid, the daylight in the tile's rooms (rgrid_t), in its shared part.
  * Neighbouring faces share their corners' light, which is what hit saves;
  * a corner's light is a few numbers, which is what the rest saves (a third
  * of the bytes in all). */
 enum { TC_MODE, TC_HIT, TC_DIR, TC_LEN, TC_EDGE, TC_P0, TC_UV, TC_LIT, TC_EMIT, TC_WIN, TC_BLK,
        TC_SHADE, TC_SKY, TC_BQ, TC_TINT, TC_WATT, TC_WCOL, TC_WIN2,
-       TC_BAMP, TC_BNC, TC_PFLAG, TC_BCOL, TC_UVI, TC_COUNT };
+       TC_BAMP, TC_BNC, TC_PFLAG, TC_BCOL, TC_UVI, TC_ROOM, TC_GRID, TC_COUNT };
 
 enum { QS_AXIS, QS_PARA, QS_ANY };
 
 typedef struct { int16_t p[3]; uint8_t dir, used; uint8_t c[20]; } litslot_t;
+
+/* The quads a payload holds: per material, indices into mb[m]. */
+typedef struct { const mbuf_t *mb[MAT_COUNT]; const size_t *qi[MAT_COUNT]; size_t n[MAT_COUNT]; } quadset_t;
+
+static int axis_dir(const int e[3], int *len) {
+    int d = -1;
+    for (int a = 0; a < 3; a++)
+        if (e[a]) {
+            if (d >= 0) return -1;
+            d = a * 2 + (e[a] < 0);
+            *len = abs(e[a]);
+        }
+    return d;
+}
+
+/* The daylight in a tile's rooms (room.c), which a corner takes from the
+ * voxels of air before it: kept by voxel, a level each, not by corner, whose
+ * light it is several times over. Column grid of a shared part, for the
+ * tile's others too: i16 x, y, z of its first voxel, u16 its size in bricks
+ * of RG^3 voxels; a bit a brick (x, z, y, the first the lowest), 0 for none
+ * with any light or solid voxel that is asked for; per brick there RG^2
+ * bytes, a bit a voxel, 1 solid; then per voxel of those that is not, its
+ * level less what rgrid_guess makes of the ones before it, signs folded in.
+ * Voxels no corner asks for are whatever packs best. */
+#define RG 8
+enum { RV_NONE = 64, RV_SOLID = 128 }; /* in v: over the level, a voxel not (yet) there, a solid one */
+typedef struct { int o[3], n[3], sx, sxz; uint8_t *v; bytes_t out; } rgrid_t; /* v with one more to the low side of each axis */
+
+static size_t rgrid_at(const rgrid_t *g, int x, int y, int z) {
+    return ((size_t)(y - g->o[1] + 1) * (size_t)g->sxz) + (size_t)((z - g->o[2] + 1) * g->sx + x - g->o[0] + 1);
+}
+/* from the seven voxels before the one at p */
+static int rgrid_guess(const uint8_t *p, int sx, int sxz) {
+    const int a = p[-1], b = p[-sx], c = p[-sxz];
+    if (!((a | b | c) & RV_NONE)) {
+        const int A = a & 63, B = b & 63, C = c & 63;
+        const int ab = p[-1 - sx], ac = p[-1 - sxz], bc = p[-sx - sxz], abc = p[-1 - sx - sxz];
+        if ((ab | ac | bc | abc) & RV_NONE) return (A + B + C + 1) / 3;
+        const int lo = A < B ? A < C ? A : C : B < C ? B : C, hi = A > B ? A > C ? A : C : B > C ? B : C;
+        const int s = A + B + C - (ab & 63) - (ac & 63) - (bc & 63) + (abc & 63);
+        return s < lo ? lo : s > hi ? hi : s;
+    }
+    int s = 0, m = 0;
+    if (!(a & RV_NONE)) s += a & 63, m++;
+    if (!(b & RV_NONE)) s += b & 63, m++;
+    if (!(c & RV_NONE)) s += c & 63, m++;
+    return m ? (s + m / 2) / m : 0;
+}
+/* the way a corner is lit from: an axis quad's by its dir (e1's axis x 6 + e2's), any other's and a plant's up */
+static void rgrid_way(int dir, int plant, int n[3]) {
+    n[0] = n[2] = 0; n[1] = 1;
+    if (dir < 0 || plant) return;
+    const int a = dir / 6 >> 1, b = dir % 6 >> 1, neg = (dir / 6 ^ dir % 6) & 1;
+    n[1] = 0;
+    n[3 - a - b] = (b + 1) % 3 == a ? 1 - 2 * neg : 2 * neg - 1; /* e2 x e1 */
+}
+/* a corner's, in 1/ROOM_Q; sky: its byte (rays open + 32 x wet). Without a grid (level 2) as if it were
+ * lit from the open air */
+static int room_by_grid(const rgrid_t *g, const int16_t P[3], int dir, int plant, int sky) {
+    const int open = sky & 31;
+    if (open >= SKY_RAYS / 2) return 0;
+    if (!g) return (int)lrint((double)ROOM_MAX * ROOM_Q * (1 - open / (0.5 * SKY_RAYS)));
+    int n[3], at[8][3];
+    float w[8];
+    uint8_t lv[8];
+    rgrid_way(dir, plant, n);
+    const int k = room_ask(P, n, at, w);
+    for (int i = 0; i < k; i++) {
+        const uint8_t v = g->v[rgrid_at(g, at[i][0], at[i][1], at[i][2])];
+        lv[i] = v & RV_SOLID ? ROOM_SOLID : v & RV_NONE ? 0 : v;
+    }
+    return (int)lrintf(room_of(lv, w, k, open));
+}
+
+/* f(g, corner, the way it faces, rays open, arg) for every corner of a tile's parts that takes a room's daylight */
+typedef void corner_f(rgrid_t *g, const int16_t P[3], const int n[3], int open, void *arg);
+static void rgrid_corners(const quadset_t part[3], corner_f *f, rgrid_t *g, void *arg) {
+    for (int k = 0; k < 3; k++)
+        for (int m = 0; m < MAT_COUNT; m++)
+            for (size_t i = 0; i < part[k].n[m]; i++) {
+                const mbuf_t *mb = part[k].mb[m];
+                const size_t v = part[k].qi[m][i] * 4;
+                int any = 0;
+                for (size_t c = v; c < v + 4; c++) any |= mb->par[c * PSTRIDE] != 255 && (mb->par[c * PSTRIDE] & 31) < SKY_RAYS / 2;
+                if (!any) continue;
+                int16_t P[4][3];
+                int e1[3], e2[3], para = 1, l, n[3];
+                for (int c = 0; c < 4; c++)
+                    for (int a = 0; a < 3; a++) P[c][a] = (int16_t)lrintf(mb->pos[(v + (size_t)c) * 3 + (size_t)a] * POS_Q);
+                for (int a = 0; a < 3; a++) {
+                    e1[a] = P[1][a] - P[0][a];
+                    e2[a] = P[3][a] - P[0][a];
+                    para &= P[2][a] == (int16_t)(P[1][a] + P[3][a] - P[0][a]);
+                }
+                const int a1 = axis_dir(e1, &l), a2 = axis_dir(e2, &l);
+                rgrid_way(para && a1 >= 0 && a2 >= 0 ? a1 * 6 + a2 : -1, !mb->col[v * VSTRIDE + 7], n);
+                for (int c = 0; c < 4; c++) {
+                    const int sky = mb->par[(v + (size_t)c) * PSTRIDE];
+                    if (sky != 255 && (sky & 31) < SKY_RAYS / 2) f(g, P[c], n, sky & 31, arg);
+                }
+            }
+}
+/* the box of the voxels they ask for: from g->o to arg */
+static void rgrid_bound(rgrid_t *g, const int16_t P[3], const int n[3], int open, void *arg) {
+    (void)n; (void)open;
+    int *hi = arg;
+    for (int a = 0; a < 3; a++) {
+        const int b = (int)floorf((float)P[a] / POS_Q);
+        if (b - 1 < g->o[a]) g->o[a] = b - 1;
+        if (b + 1 > hi[a]) hi[a] = b + 1;
+    }
+}
+/* how much of its daylight the corner that takes the most of a voxel's lets through, in 1/8: 0 asked for by none */
+static void rgrid_mark(rgrid_t *g, const int16_t P[3], const int n[3], int open, void *arg) {
+    uint8_t *ask = arg;
+    int at[8][3];
+    float w[8];
+    const int k = room_ask(P, n, at, w);
+    const uint8_t v = (uint8_t)(8 - open * 8 / (SKY_RAYS / 2));
+    for (int i = 0; i < k; i++) {
+        uint8_t *q = &ask[rgrid_at(g, at[i][0], at[i][1], at[i][2])];
+        if (*q < v) *q = v;
+    }
+}
+static void rgrid_free(rgrid_t *g) { free(g->v); free(g->out.p); }
+/* The grid of a tile's parts, packed in g->out; 0 if none of their corners could have a room's daylight */
+static int rgrid_make(rgrid_t *g, const quadset_t part[3]) {
+    int hi[3] = { -99999, -99999, -99999 };
+    *g = (rgrid_t){ .o = { 99999, 99999, 99999 } };
+    rgrid_corners(part, rgrid_bound, g, hi);
+    if (hi[0] < g->o[0]) return 0;
+    for (int a = 0; a < 3; a++) g->n[a] = (hi[a] - g->o[a]) / RG + 1;
+    g->sx = g->n[0] * RG + 1;
+    g->sxz = g->sx * (g->n[2] * RG + 1);
+    const size_t size = (size_t)g->sxz * (size_t)(g->n[1] * RG + 1);
+    uint8_t *ask = calloc(size, 1);
+    float *lv = malloc(size * sizeof *lv);
+    g->v = malloc(size);
+    if (!ask || !lv || !g->v) { fprintf(stderr, "oom\n"); exit(1); }
+    memset(g->v, RV_NONE, size);
+    rgrid_corners(part, rgrid_mark, g, ask);
+    const int nb = g->n[0] * g->n[1] * g->n[2];
+    uint8_t *there = calloc((size_t)(nb + 7) / 8, 1);
+    bytes_t solid = { 0 }, diff = { 0 };
+    for (int b = 0; b < nb; b++) {
+        const int x0 = g->o[0] + b % g->n[0] * RG, z0 = g->o[2] + b / g->n[0] % g->n[2] * RG, y0 = g->o[1] + b / g->n[0] / g->n[2] * RG;
+        int any = 0;
+        for (int i = 0; i < RG * RG * RG; i++) {
+            const int x = x0 + i % RG, z = z0 + i / RG % RG, y = y0 + i / RG / RG;
+            const size_t at = rgrid_at(g, x, y, z);
+            if (ask[at]) { lv[at] = room_level(x, y, z); any |= lv[at] != 0; }
+        }
+        if (!any) continue;
+        there[b >> 3] |= (uint8_t)(1 << (b & 7));
+        for (int r = 0; r < RG * RG; r++) {
+            const size_t at = rgrid_at(g, x0, y0 + r / RG, z0 + r % RG);
+            uint8_t s = 0;
+            for (int x = 0; x < RG; x++) { /* as the row before where it does not matter */
+                const int on = ask[at + (size_t)x] ? lv[at + (size_t)x] < 0
+                                                   : g->v[at + (size_t)x - (size_t)(r % RG ? g->sx : g->sxz)] >> 7;
+                if (on) { s |= (uint8_t)(1 << x); g->v[at + (size_t)x] |= RV_SOLID; }
+            }
+            bput(&solid, &s, 1);
+        }
+        for (int i = 0; i < RG * RG * RG; i++) {
+            const size_t at = rgrid_at(g, x0 + i % RG, y0 + i / RG / RG, z0 + i / RG % RG);
+            const int guess = rgrid_guess(g->v + at, g->sx, g->sxz);
+            int v = guess;
+            if (g->v[at] & RV_SOLID) { g->v[at] = (uint8_t)(RV_SOLID | guess); continue; }
+            /* the guess will do within 3/4 of a level, more where little of it shows */
+            if (ask[at] && fabsf(lv[at] - (float)guess) > 6.0f / ask[at]) v = (int)lrintf(lv[at]);
+            const uint8_t d = (uint8_t)(v >= guess ? 2 * (v - guess) : 2 * (guess - v) - 1);
+            g->v[at] = (uint8_t)v;
+            bput(&diff, &d, 1);
+        }
+    }
+    const int16_t head[6] = { (int16_t)g->o[0], (int16_t)g->o[1], (int16_t)g->o[2], (int16_t)g->n[0], (int16_t)g->n[1], (int16_t)g->n[2] };
+    bput(&g->out, head, sizeof head);
+    bput(&g->out, there, (size_t)(nb + 7) / 8);
+    bput(&g->out, solid.p, solid.n);
+    bput(&g->out, diff.p, diff.n);
+    free(ask); free(lv); free(there); free(solid.p); free(diff.p);
+    return 1;
+}
 
 /* What the encoder carries from quad to quad: the last colours at each
  * axis-quad corner (hit's table) and the last corner 0 (p0's delta). A
@@ -71,6 +258,8 @@ typedef struct {
     undo_t *undo;
     size_t nundo, cundo;
     int journal;
+    const rgrid_t *room; /* or NULL */
+    int room_out; /* it is still to be written */
 } tenc_t;
 
 static void tenc_init(tenc_t *e, size_t quads) {
@@ -106,20 +295,6 @@ static litslot_t *lit_slot(const tenc_t *e, const int16_t p[3], int dir) {
     }
 }
 
-/* The quads a payload holds: per material, indices into mb[m]. */
-typedef struct { const mbuf_t *mb[MAT_COUNT]; const size_t *qi[MAT_COUNT]; size_t n[MAT_COUNT]; } quadset_t;
-
-static int axis_dir(const int e[3], int *len) {
-    int d = -1;
-    for (int a = 0; a < 3; a++)
-        if (e[a]) {
-            if (d >= 0) return -1;
-            d = a * 2 + (e[a] < 0);
-            *len = abs(e[a]);
-        }
-    return d;
-}
-
 /* A corner's colour bytes (COLOR_0, _SUN, _BLK) from what bake() made
  * them of, as the viewer's lightFromPar works them out: par (see PSTRIDE),
  * with no sun when its windows are empty. All in doubles, as JavaScript
@@ -127,14 +302,14 @@ static int axis_dir(const int e[3], int *len) {
 static void light_from_par(const uint8_t *R, int nosun, uint8_t out[9]) {
     const double F = SKY_FLOOR, MIN = LIGHT_MIN, MAX = LIGHT_MAX, BMAX = BLOCK_MAX, BD = BLOCK_DAY;
     double sky = F + (1 - F) * (R[0] & 31) / SKY_RAYS, blk = R[1] / 255.0, sh = R[5] / 255.0 * (double)ALBEDO;
-    double wet = (R[0] >> 5) / 4.0, att = R[6] / 255.0;
+    double wet = (R[0] >> 5) / 4.0, att = R[6] / 255.0, room = R[13] / ROOM_Q;
     for (int c = 0; c < 3; c++) {
         double sc = SKY_COL[c], bc = block_sat(R[10] / 255.0 * 2, R[11] / 255.0 * 2, R[12] / 255.0 * 2, c, blk), uc = SUN_COL[c];
         double base = sc * sky + BD * bc * blk, t = R[2 + c] / 255.0 * 0.5;
         double l1 = base < MIN ? MIN : base > MAX ? MAX : base;
         double l0 = base + uc > MAX ? MAX : base + uc;
         double lb = bc * blk > BMAX ? BMAX : bc * blk;
-        l1 *= sh; l0 *= sh; lb *= sh;
+        l1 = (l1 + room) * sh; l0 = (l0 + room) * sh; lb *= sh;
         if (wet > 0) { /* bake()'s water: dimmed, taking on its colour */
             double wc = R[7 + c] / 255.0, f = 1 - wet + att * (0.75 + 0.25 * wc), g = (wet - att) * wc * 0.22;
             l1 = l1 * f + g; l0 = l0 * f + g; lb = lb * f + g;
@@ -368,7 +543,14 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e, int sor
                     continue;
                 }
                 const uint8_t *Ri = R + i * PSTRIDE;
-                bput(&col[TC_SKY], Ri, 1);
+                /* a room's daylight, where the grid would have another */
+                uint8_t sk = Ri[0];
+                if (abs(room_by_grid(e->room, P[i], dir, !C[7], sk) - Ri[13]) > (e->room ? 1 : 2)) {
+                    const uint8_t rm = e->room ? Ri[13] : (uint8_t)((Ri[13] + 2) / 4);
+                    sk += 17;
+                    bput(&col[TC_ROOM], &rm, 1);
+                }
+                bput(&col[TC_SKY], &sk, 1);
                 if (blk) { bput(&col[TC_BQ], Ri + 1, 1); bput(&col[TC_BCOL], Ri + 10, 3); }
                 if (tinted) bput(&col[TC_TINT], Ri + 2, 3);
                 if (Ri[0] >> 5) { bput(&col[TC_WATT], Ri + 6, 1); bput(&col[TC_WCOL], Ri + 7, 3); }
@@ -391,7 +573,8 @@ static size_t tile_payload(bytes_t *out, const quadset_t *qs, tenc_t *e, int sor
     free(win.p);
     free(win2.p);
     free(uvi.p);
-    bput(out, "M3TB", 4);
+    if (e->room_out) bput(&col[TC_GRID], e->room->out.p, e->room->out.n);
+    bput(out, "M3TD", 4);
     bput(out, nq, sizeof nq);
     for (int c = 0; c < TC_COUNT; c++) { uint32_t n = (uint32_t)col[c].n; bput(out, &n, 4); }
     for (int c = 0; c < TC_COUNT; c++) {
@@ -553,17 +736,21 @@ static void *tile_worker(void *arg) {
         split_tile(t, j->m0, j->q0, j->m1, j->q1, part, ix);
         tenc_t e;
         tenc_init(&e, qs_total(&part[0]) + qs_total(&part[1]) + qs_total(&part[2]));
+        rgrid_t room = { 0 };
+        if (qs_total(&part[0]) && rgrid_make(&room, part)) e.room = &room;
         /* shared, then level 0's part from where it left off, then rewound
          * to there, level 1's */
         size_t n[3];
         for (int k = 0; k < 3; k++) {
             if (k == 2 && n[1]) tenc_rewind(&e);
             bytes_t b = { 0 };
+            e.room_out = e.room && !k;
             n[k] = part_payload(&b, &part[k], &e);
             if (n[k]) j->gz[t][k] = b; /* gzipped after, a part a job (gz_worker) */
             else free(b.p);
         }
         tenc_free(&e);
+        rgrid_free(&room);
         j->quads[2][t] = n[0];
         j->quads[0][t] = n[0] + n[1];
         j->quads[1][t] = n[0] + n[2];

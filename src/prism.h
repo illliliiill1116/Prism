@@ -285,9 +285,9 @@ void load_block_entities(const nbt_pool_t *pool, const nbt_tag_t *root);
 extern int occ_top; /* highest grid y holding an occluder */
 #define SKY_RAYS 16
 #define VSTRIDE 24 /* vertex colour bytes: COLOR_0, _SUN, _SUNWIN, _BLK, _BNC, _BAMP (see bounce) */
-#define PSTRIDE 13 /* sky rays open + 32 x wet samples (255: the colours are kept as they are), block
+#define PSTRIDE 14 /* sky rays open + 32 x wet samples (255: the colours are kept as they are), block
                       light, tint rgb, shade, water: light through it (see bake), its colour rgb,
-                      the block light's colour rgb (in BCOL_Q) */
+                      the block light's colour rgb (in BCOL_Q), a room's daylight (in 1/ROOM_Q) */
 #define THIN_ALPHA 191
 
 #define LEAF_ALPHA 240
@@ -334,6 +334,10 @@ static inline double block_sat(double bc0, double bc1, double bc2, int c, double
 #define BLOCK_MAX 1.9f
 static const float SKY_COL[3] = { 0.54f, 0.52f, 0.61f }; /* cool, under open sky: a fifth of the 2.5D violet */
 #define SKY_FLOOR 0.20f /* share of skylight that reaches anywhere (the sky's bounce) */
+#define ROOM_MAX 0.36f /* the most daylight a corner in a room has (room_day), in LIGHT_MIN's units */
+#define ROOM_Q 128.0 /* as a byte */
+#define ROOM_LEVELS 48 /* and in the air (room_level) */
+#define ROOM_SOLID 255 /* in room_of's levels, a solid voxel */
 #define LIGHT_MIN 0.25f
 #define LIGHT_MAX 1.40f
 #define ALBEDO 0.88f    /* the 2.5D LIGHT_ALBEDO; lit ground sums a bit over 1 */
@@ -360,14 +364,14 @@ extern int lc_bits;
 typedef struct {
     _Atomic uint32_t state; /* 0 empty, 1 being written, 2 ready */
     uint32_t key[4];
-    float L[5][3];
+    float L[6][3];
     uint16_t bq[BOUNCE_ANGLES][3]; /* bounce(), in 1/BQ_ONE */
     uint8_t swin[4], nwin;
     uint8_t bcol[3]; /* bake()'s block light colour, in BCOL_Q */
 } lcache_t;
 
 extern lcache_t *lcache;
-int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
+int corner_light(const float p[3], const float n[3], int leaf, float L[6][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
                  uint8_t bcol[3]);
 
 /* ---- light/bounce.c ---- */
@@ -405,6 +409,14 @@ extern fcache_t *fcache;
 void bounce(const float p[3], const float n[3], float B[BOUNCE_ANGLES][3]);
 float lamp_bounce(const float p[3], const float n[3]);
 float lamps_on_face(int x, int y, int z, int f);
+
+/* ---- light/room.c ---- */
+
+void room_fill(void);
+float room_day(const float p[3], const float n[3], int open);
+int room_ask(const int16_t P[3], const int n[3], int at[8][3], float w[8]);
+float room_of(const uint8_t lv[8], const float w[8], int n, int open);
+float room_level(int x, int y, int z);
 
 /* ---- mesh/mesh.c ---- */
 
@@ -484,7 +496,7 @@ int write_glb(const char *path, mbuf_t merged[MAT_COUNT], size_t tile_q0[MAT_COU
 /* The map's format: what map.json and every index.json say they are in
  * ("format"), which the viewer checks. Bump it with any change the viewer
  * of the time could not read. */
-#define MAP_FORMAT 3
+#define MAP_FORMAT 4
 #define TILES_FILE "tiles.bin"
 
 int pack_level_tiles(mbuf_t m0[MAT_COUNT], size_t q0[MAT_COUNT][NTILES + 1], mbuf_t m1[MAT_COUNT],

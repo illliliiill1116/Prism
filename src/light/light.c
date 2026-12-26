@@ -690,11 +690,11 @@ again:
  * (out - dark) scaled by where the sun is and sun_mask. blk3 is the
  * block light alone at full strength; dark holds BLOCK_DAY of it. bcol:
  * the block light's colour (block_light_at). */
-static void bake(const float p[3], const float n[3], int leaf, float out[3], float dark[3], float blk3[3], float prm[6],
+static void bake(const float p[3], const float n[3], int leaf, float out[3], float dark[3], float blk3[3], float prm[7],
                  uint8_t bcol[3]) {
     float o[3] = { p[0] + n[0] * 0.02f, p[1] + n[1] * 0.02f, p[2] + n[2] * 0.02f };
     for (int c = 0; c < 3; c++) blk3[c] = 0;
-    prm[0] = -1; prm[1] = 0; prm[2] = 1; prm[3] = prm[4] = prm[5] = 0;
+    prm[0] = -1; prm[1] = 0; prm[2] = 1; prm[3] = prm[4] = prm[5] = prm[6] = 0;
     const float sun = 1;
     /* sky: the whole upper dome seen from the air in front of the face, so
      * an open wall sees as much sky as open ground */
@@ -709,6 +709,8 @@ static void bake(const float p[3], const float n[3], int leaf, float out[3], flo
     }
     int open = (int)lrintf(seen); /* as the tiles keep it */
     float sky = SKY_FLOOR + (1 - SKY_FLOOR) * (float)open / SKY_RAYS;
+    float room = (float)(lrintf(room_day(p, n, open) * (float)ROOM_Q) / ROOM_Q);
+    prm[6] = room;
     float shade = face_shade(n, leaf);
     float blk[3], bc[3];
     block_light_at(p, n, (float)open / SKY_RAYS, blk, bcol);
@@ -723,7 +725,7 @@ static void bake(const float p[3], const float n[3], int leaf, float out[3], flo
         for (int k = 0; k < 2; k++) {
             float l = SKY_COL[c] * sky + BLOCK_DAY * bc[c] * blk[c] + (k ? 0 : SUN_COL[c] * sun);
             l = l < LIGHT_MIN ? LIGHT_MIN : l > LIGHT_MAX ? LIGHT_MAX : l;
-            lit[k][c] = l * shade * ALBEDO;
+            lit[k][c] = (l + room) * shade * ALBEDO;
         }
         /* at full strength, no floor: unlit corners stay 0 */
         float l = bc[c] * blk[c];
@@ -810,7 +812,7 @@ static lcache_t *lc_find(const uint32_t k[4], int claim) {
 /* bake(), sun_window() and bounce() for p lit as facing n (a leaf face if
  * leaf), through the cache; the bounce rounded as the cache keeps it, so a
  * corner comes out the same either way */
-int corner_light(const float p[3], const float n[3], int leaf, float L[5][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
+int corner_light(const float p[3], const float n[3], int leaf, float L[6][3], uint8_t swin[4], float B[BOUNCE_ANGLES][3],
                  uint8_t bcol[3]) {
     uint32_t k[4];
     lcache_t *e = lcache && lc_key(p, n, leaf, k) ? lc_find(k, 1) : NULL;

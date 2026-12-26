@@ -32,7 +32,7 @@ export function setupWarm(app) {
     }
     function warm() {
         /* as the frame's: a program is made for the target it draws to */
-        renderer.setRenderTarget(app.fx ? composer.readBuffer : null);
+        renderer.setRenderTarget(app.fx ? app.sceneRT : null);
         const skyDone = compile([sky]), plain = setOf(false), plainDone = compile(plain);
         const fullDone = shadowOn ? compile(setOf(true)) : plainDone;
         const mats = plain.map(o => o.material);

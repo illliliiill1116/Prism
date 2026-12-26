@@ -18,6 +18,11 @@ remainder, since the shared part is already there. Each part is gzipped on
 its own. The format is documented where it is written (`tile_payload` and
 `write_tiles` in `src/tiles/tiles.c`) and decoded in `viewer/js/tile.js`.
 
+The daylight inside rooms (`src/light/room.c`) is kept by voxel of air, not
+by corner: a small grid of levels in each tile's shared part, from which the
+viewer works out what each corner has. Corners the grid would get wrong are
+written out, so the viewer never shows other than what was baked.
+
 `solid.bin` holds, per block, the height each quarter of its floor is
 solid to, plus flags for water, lava and climbing, as a small palette and a
 byte per block per tile. The viewer reads only the tiles around the walker.
@@ -32,8 +37,9 @@ fire and campfire. Optional too: without it (`"anim"` missing from
 `viewer/js/anim.js`.
 
 `map.json` and every `index.json` carry the format number (`"format"`).
-The baker writes 3, the viewer reads 2 and 3 (2 is the same data packed
-7-13% larger); a map in any other format it refuses and asks for a rebake.
+The baker writes 4, the viewer reads 2 to 4 (3 has no daylight inside
+rooms, 2 besides is packed 7-13% larger); a map in any other format it
+refuses and asks for a rebake.
 `prism map` bakes every region of an older map again, once.
 
 A world taller than the usual -64..319 (a datapack's dimension height) is

@@ -343,7 +343,7 @@ export function setupMap(app) {
             app.ready = "error: " + e;
         }
     }
-    const stale = f => `the map is in ${f ? "format " + f : "an older format"}, this viewer reads formats ${FORMATS.join(" and ")}: bake it again`;
+    const stale = f => `the map is in ${f ? "format " + f : "an older format"}, this viewer reads formats ${FORMATS[0]} to ${FORMATS[FORMATS.length - 1]}: bake it again`;
     async function loadRegion(region) {
         region.state = "loading";
         app.map.loading++;
