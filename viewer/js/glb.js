@@ -21,6 +21,11 @@ export function setupGlb(app) {
                     g.setAttribute(a, g.getAttribute("_" + a));
                     g.deleteAttribute("_" + a);
                 }
+            /* the shaders take three of COLOR_0, whose alpha is there for other readers of the file */
+            const c = g.getAttribute("color");
+            if (c && c.itemSize === 4)
+                g.setAttribute("color", c.isInterleavedBufferAttribute ? new THREE.InterleavedBufferAttribute(c.data, 3, c.offset, c.normalized)
+                    : new THREE.BufferAttribute(c.array.filter((_, i) => i % 4 < 3), 3, c.normalized));
             /* a .glb does not say what is under water (vWet): whatever has water towards the sun is taken for it */
             const blk = g.getAttribute("blk"), sun = g.getAttribute("sun");
             if (blk && sun && blk.itemSize === 4) for (let i = 0; i < blk.count; i++) if (sun.getW(i) > 0.1) blk.setW(i, 8 / 255);
