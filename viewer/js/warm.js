@@ -7,7 +7,8 @@
  * seconds. Here all are asked for at the start, side by side, and nothing is
  * drawn before the sky's is there and the materials' plain ones, which light
  * by the bake alone (as ?shadow=0) and take a tenth of the time. Those serve
- * till the full ones are ready (app.fullLight).
+ * till the full ones are ready (app.fullLight), and on where graphics are too
+ * slow for those (pace.js).
  */
 import * as THREE from "three";
 
@@ -43,11 +44,22 @@ export function setupWarm(app) {
         /* the last pass, to the page itself */
         renderer.setRenderTarget(null);
         const lastDone = app.fx ? compile([meshOf(composer.passes[composer.passes.length - 1].material)], new THREE.Scene()) : null;
-        const go = () => { app.canDraw = true; app.requestDraw(); };
-        Promise.all([skyDone, plainDone, inSceneDone, restDone, lastDone]).then(go);
-        Promise.all([skyDone, fullDone]).then(() => { app.setFullLight(); go(); });
+        const plainAll = Promise.all([skyDone, plainDone, inSceneDone, restDone, lastDone]).then(go);
+        Promise.all([plainAll, fullDone]).then(full);
+    }
+    function go() {
+        app.canDraw = true;
+        app.tryOut();
+        app.requestDraw();
+    }
+    /* tried out again: there is some of the map to draw by now */
+    function full() {
+        app.fullReady = true;
+        app.tryOut();
+        app.setFullLight(app.live);
+        app.lit = true;
+        app.requestDraw();
     }
     /* where the browser cannot compile in the background, each program at its first use, as three does */
-    app.canDraw = !renderer.extensions.has("KHR_parallel_shader_compile");
-    if (app.canDraw) app.setFullLight(); else warm();
+    if (renderer.extensions.has("KHR_parallel_shader_compile")) warm(); else { go(); full(); }
 }

@@ -496,8 +496,9 @@ float caustic() {
 }` : "float caustic() { return 1.0; }\nvec3 gShift = vec3(0.0);";
     const litMats = new Set();
     app.fullLight = false;
-    app.setFullLight = () => {
-        app.fullLight = true;
+    app.setFullLight = on => {
+        if (app.fullLight === on) return;
+        app.fullLight = on;
         for (const m of litMats) m.needsUpdate = true;
     };
     function patchLight(mat, shadowed, sunlit) {
@@ -505,7 +506,7 @@ float caustic() {
          * target's alpha past 1; where it blends, alpha is for that */
         const LIGHT_OUT = "#include <opaque_fragment>" + (mat.transparent ? "" :
             "\n\tif (gl_FragColor.a >= 1.0) gl_FragColor.a = 1.0 + min(max(lit.r, max(lit.g, lit.b)), 60.0);");
-        /* the plain program until the full one is compiled (warm.js) */
+        /* the plain program until the full one is compiled (warm.js), or for good where that is too slow (pace.js) */
         const plain = () => !shadowed || !(mat.userData.full ?? app.fullLight);
         if (shadowed) { litMats.add(mat); mat.addEventListener("dispose", () => litMats.delete(mat)); }
         mat.customProgramCacheKey = () => plain() + mat.onBeforeCompile.toString();

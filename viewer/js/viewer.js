@@ -6,7 +6,7 @@
  *     const viewer = createViewer(element, { map: "maps/world", sun: 120 });
  *
  * puts one in an element of the page, filling it and following its size.
- * The options are the URL parameters the README lists (index.html, a page
+ * The options are the URL parameters docs/viewer.md lists (index.html, a page
  * that is a viewer and nothing else, passes its own address on), plus:
  *
  *   keys     "focus" (default): the keys work while the viewer has focus
@@ -40,6 +40,7 @@ import { setupControls } from "./controls.js";
 import { setupWalk } from "./walk.js";
 import { setupLens } from "./lens.js";
 import { setupPhoto } from "./photo.js";
+import { setupPace } from "./pace.js";
 import { setupWarm } from "./warm.js";
 
 /* the URL parameters that make up the view (see onView) */
@@ -143,15 +144,15 @@ export function createViewer(container, options = {}) {
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     /* Pixel ratio: at most 2 (a phone's 3 costs 1.6x the frame for little to
-       see), lowered while frames come slow (see adaptResolution); ?pr= fixes it. */
+       see), lowered while frames come slow (pace.js); ?pr= fixes it. */
     const PR_MAX = q.has("pr") ? Number(q.get("pr")) : Math.min(window.devicePixelRatio, 2);
-    const PR_MIN = q.has("pr") ? PR_MAX : Math.min(1, PR_MAX);
+    const PR_MIN = q.has("pr") ? PR_MAX : Math.min(1, PR_MAX), PR_LOW = q.has("pr") ? PR_MAX : Math.min(0.75, PR_MAX);
     /* asking a program for its errors holds the page 0.1 s each, at its first use */
     renderer.debug.checkShaderErrors = !!options.testHooks && !q.has("quick");
     renderer.setPixelRatio(PR_MAX);
     renderer.setSize(app.width, app.height);
     root.prepend(renderer.domElement);
-    Object.assign(app, { renderer, PR_MAX, PR_MIN });
+    Object.assign(app, { renderer, PR_LOW, PR_MAX, PR_MIN });
     setupDiag(app);
 
     const scene = new THREE.Scene();
@@ -191,6 +192,7 @@ export function createViewer(container, options = {}) {
     setupLens(app);
     setupPhoto(app);
     setupBench(app);
+    setupPace(app);
     setupWarm(app);
 
     /* the element's size, whatever changes it */

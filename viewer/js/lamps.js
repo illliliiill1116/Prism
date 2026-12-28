@@ -65,6 +65,8 @@ export function setupLamps(app) {
     const slots = Array.from({ length: LAMPS }, () => ({ key: "", ver: -1, near: "" }));
     let ver = 0;
     app.lampsStale = () => { ver++; };
+    /* the maps' memory given back */
+    app.freeLamps = () => { rt.dispose(); for (const s of slots) s.key = ""; };
     /* what is shown within a lamp's reach: its map holds till that changes */
     const nearOf = l => {
         let k = "";
@@ -189,7 +191,7 @@ void main() {
     /* lights: the nearest, in order. How much each counts goes by its distance alone: by its rank among
      * them, the shadows of a room of torches came and went with every step. */
     function renderLamps(lights) {
-        if (!ON) return;
+        if (!ON || !app.live) return;
         const e = camera.position, n = Math.min(lights.length, LAMPS), todo = [];
         const far = lights.length > LAMPS ? Math.min(REACH, Math.hypot(lights[LAMPS].x - e.x, lights[LAMPS].y - e.y, lights[LAMPS].z - e.z)) : REACH;
         const list = lights.slice(0, n).map(l => {

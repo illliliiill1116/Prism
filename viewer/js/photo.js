@@ -69,6 +69,9 @@ export function setupPhoto(app) {
     /* scale: the photo's size in screens a side, else the panel's */
     async function shoot(scale) {
         if (shooting) return;
+        /* what slow frames took off (pace.js) is back for a photo, which can take its time */
+        const held = renderer.getPixelRatio(), quads = app.quadBudget;
+        if (held < app.PR_MIN) { renderer.setPixelRatio(app.PR_MIN); sizeEffects(); }
         const W = renderer.domElement.width, H = renderer.domElement.height;
         let k = Number(scale) || Number(scaleSel.value) || 1;
         while (k > 1 && (W * k * H * k > SHOT_MAX_PX || Math.max(W, H) * k > SHOT_MAX_SIDE)) k--;
@@ -79,6 +82,7 @@ export function setupPhoto(app) {
         try {
             /* the detail for the larger picture */
             if (app.map && k > 1) {
+                app.quadBudget = app.BUDGET_MAX;
                 zoomK.value /= k;
                 const t0 = performance.now();
                 for (let n = 0; performance.now() - t0 < SHOT_WAIT; ) {
@@ -147,7 +151,8 @@ export function setupPhoto(app) {
             app.shot = null;
             gradK.value = 1;
             if (avg) avg.free();
-            if (renderer.getPixelRatio() !== ratio) { renderer.setPixelRatio(ratio); sizeEffects(); }
+            app.quadBudget = quads;
+            if (renderer.getPixelRatio() !== held) { renderer.setPixelRatio(held); sizeEffects(); }
             shotGrab.want = false;
             waterU.uFullOn.value = 0;
             shotGrab.free();

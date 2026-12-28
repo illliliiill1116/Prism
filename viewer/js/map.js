@@ -27,7 +27,7 @@ export function setupMap(app) {
     /* Quad budget: tiles nearest the camera take their finest level in range
      * while the quads shown (each 4 vertices, 144 bytes of GPU memory) stay
      * within it, the rest a coarser one. A phone or a small-memory device
-     * starts lower, and slow frames lower it further (see adaptResolution).
+     * starts lower, and slow frames lower it further (pace.js).
      * ?budget= in millions of quads. */
     const WEAK = (navigator.deviceMemory || 8) <= 4 || matchMedia("(pointer: coarse)").matches;
     const BUDGET_MAX = (q.has("budget") ? Number(q.get("budget")) : WEAK ? 2 : 8) * 1e6, BUDGET_MIN = Math.min(0.6e6, BUDGET_MAX);
@@ -540,9 +540,10 @@ export function setupMap(app) {
         app.map.shownQuads = quads;
         app.map.moving = swayNear() || rippleNear();
         info.textContent = `tiles: ${shown[0]} full, ${shown[1]} no plants, ${shown[2]} coarse; ${(quads * 2 / 1e6).toFixed(2)} M triangles` +
-            `${app.quadBudget < BUDGET_MAX || WEAK ? ` (budget ${(app.quadBudget * 2 / 1e6).toFixed(1)} M)` : ""}; ${app.map.inflight} loading`;
-        app.map.settled = app.fullLight && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue;
-        app.ready = app.fullLight && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue ? true : app.ready === true ? true : false;
+            `${app.quadBudget < BUDGET_MAX || WEAK ? ` (budget ${(app.quadBudget * 2 / 1e6).toFixed(1)} M)` : ""}; ` +
+            `${shadowOn && !app.live ? "live shadows off to keep up; " : ""}${app.map.inflight} loading`;
+        app.map.settled = app.lit && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue;
+        app.ready = app.lit && app.map.inflight === 0 && !want.length && !app.map.loading && !regionsDue ? true : app.ready === true ? true : false;
     }
 
     /* whether a tile drawn with its plants (level 0) is in view within the

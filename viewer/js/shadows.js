@@ -14,7 +14,7 @@
  * ?leaftint=); plants likewise (?plantsss=), and sway in the wind
  * (?wave=, 0 = still; frames keep coming while plants are in view).
  * ?shadow=0
- * turns the map off. The map is laid on the ground (an oblique projection,
+ * turns the map off, as slow graphics do (pace.js). The map is laid on the ground (an oblique projection,
  * so its texels stay put as the sun moves), and while the sun moves two
  * maps a SUN_STEP apart are blended rather than one redrawn every frame,
  * which made the hard edges shimmer. While it is still, the second one holds
@@ -45,6 +45,7 @@ export function setupShadows(app) {
     const CAS_R = [7, 20, 56, 160], CAS_SIZE = SHADOW_SIZE / 2, LIVE0 = 110, LIVE1 = 150; /* see casBox */
     const PLANT_BIAS = 0.15; /* blocks: see nearShadowIn */
     const shadowOn = q.get("shadow") !== "0";
+    app.live = shadowOn; /* off again where frames come too slowly (pace.js) */
     function depthRT(size = SHADOW_SIZE) {
         const n = shadowOn ? size : 1;
         /* the depth is read, and the solid map's colour: the thin flag (see THIN_A) */
@@ -216,7 +217,7 @@ void main() {
     }
     function renderShadow() {
         rayU.uRayOn.value = 0;
-        if (!shadowOn || !shadowMeshes.size || SUN_DIR.y < 0) return;
+        if (!app.live || !shadowMeshes.size || SUN_DIR.y < 0) return;
         /* bound where the screen corners' rays meet the target's height (or
          * reach 3x the target distance), seen from the sun */
         const d = camera.position.distanceTo(controls.target);
@@ -362,6 +363,12 @@ void main() {
         for (const [o] of shadowMeshes) { o.material = o.userData.mat; o.visible = o.userData.vis; }
         scene.fog = fog; sky.visible = true;
     }
+    /* the maps' memory given back; they are made again when next drawn */
+    app.freeShadows = () => {
+        for (const sl of shadowSlots) if (sl) { for (const rt of sl.rts) rt.dispose(); sl.deg = sl.cas = NaN; }
+        for (const sl of rayMaps) { sl.rt.dispose(); sl.deg = NaN; }
+        shadowBox.H = 0;
+    };
     /* tests: the eye's shade as the shafts read it */
     function eyeShade() {
         const b = new Uint16Array(4);
