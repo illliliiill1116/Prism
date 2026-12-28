@@ -24,6 +24,21 @@
 #define CORE 27
 _Static_assert(BACK + CORE + 1 == REG / 16, "a window is BACK + CORE + 1 chunks");
 
+/* About where the ground of the window's core is, world y: the middle one
+ * of its columns' tops, but no higher than the usual sea. */
+static int ground_of(const int core[4]) {
+    static int count[GRID_H_MAX + 1];
+    memset(count, 0, sizeof count);
+    int n = 0, y = 0;
+    for (int z = core[1]; z <= core[3]; z++)
+        for (int x = core[0]; x <= core[2]; x++) {
+            int t = coltop[(z - reg_z0) * GW + (x - reg_x0)];
+            if (t >= 0) { count[t]++; n++; }
+        }
+    for (int seen = 0; y < grid_h && (seen += count[y]) * 2 < n;) y++;
+    return y + grid_y0 < 62 ? y + grid_y0 : 62;
+}
+
 static int floor_div(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
 typedef struct { int cx, cz; double key; } win_t;
@@ -45,7 +60,7 @@ int cmd_iso(int argc, char **argv) {
     int x0 = atoi(argv[3]), z0 = atoi(argv[4]), x1 = atoi(argv[5]), z1 = atoi(argv[6]);
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
     if (z0 > z1) { int t = z0; z0 = z1; z1 = t; }
-    iso_opts_t o = { .scale = 16, .ss = 1, .shadows = 1, .threads = 16, .sun = 136.4f };
+    iso_opts_t o = { .scale = 16, .ss = 1, .shadows = 1, .threads = 16, .sun = 136.4f, .relief = 1 };
     int ymin = GRID_Y0, rays = 16;
     double yaw = 0;
     for (int i = 8; i < argc; i++) {
@@ -88,7 +103,8 @@ int cmd_iso(int argc, char **argv) {
     printf("iso: %d x %d blocks, %d window%s, up to %d x %d px\n", x1 - x0 + 1, z1 - z0 + 1, nx * nz,
            nx * nz > 1 ? "s" : "", img.w, img.h);
     double t_load = 0, t_mesh = 0, t_draw = 0;
-    int done = 0;
+    int done = 0, grounded = 0; /* o.ground is the first window's, so the cut has no steps */
+    o.ymin = ymin;
     win_t *wins = xmalloc((size_t)nx * nz * sizeof *wins);
     for (int i = 0; i < nx; i++)
         for (int j = 0; j < nz; j++) {
@@ -113,6 +129,7 @@ int cmd_iso(int argc, char **argv) {
             long lit, emitters;
             window_load(rdir, vx >= 0 ? cx - BACK : cx - 1, vz >= 0 ? cz - BACK : cz - 1, &atlas, &lit, &emitters);
             sky_from_cave_y(); /* as the bake: the air under a structure is no cave */
+            if (!grounded && chunks_loaded) { o.ground = ground_of(core); grounded = 1; }
             window_clear_outside(x0, z0, x1, z1, ymin);
             double b = now_s();
             lod_mode = 0;

@@ -5,14 +5,19 @@
  * sun.js) with the sun at one angle: the baked sky, block and bounced light
  * and sun windows, the near shadows from a shadow map along the sun, the
  * shade lift and the glow of light-giving blocks. Left out: the effects
- * (bloom, grade, haze), ripples, glints and plants' wind.
+ * (bloom, grade, haze), ripples, glints and plants' wind. With relief
+ * (prism iso's) it is lit for a view from afar on top of that: the lie of
+ * the land (relief.c), shade bluer and deeper against a warmer sun, still
+ * water that mirrors the land and the sky, the lamps' glow over what is
+ * about them, and cut sides that go by the time of day and darken downwards.
  *
  * A world area is drawn window by window (iso_draw), each into the part
  * of the image it covers, in bands of rows, a thread each. Per band: the
  * opaque and cut-out triangles' nearest one per pixel (a visibility
  * buffer, so each pixel is shaded once), the nearest water surface, then
  * the shading; glass behind the water, the water seen through to what is
- * under it, glass in front.
+ * under it, glass in front. With relief there is another such buffer for
+ * what still water mirrors: the triangles over it, upside down.
  *
  * A window's core is the part of it that is its own to draw; the rest is
  * there for what the core's pixels see through water and for its shadows.
@@ -54,13 +59,42 @@
 /* the light on cut-away walls (linear), the right (+x) and left (+z) sides */
 #define CUT_X 0.30f
 #define CUT_Z 0.40f
+/* with relief: how much darker the cut is at its foot */
+#define CUT_FOOT 0.65f
+/* and by day: the sky's light and the sun's are tinted, the shade is deeper */
+static const float SKY_TINT[3] = { 0.013f, -0.06f, 0.35f }, SUN_TINT[3] = { 0.06f, 0, -0.12f };
+#define SHADE_DEEP 0.30f
+/* and the shade's texels go towards the sky's blue at their own brightness,
+ * the more the less blue they have: tinted light alone does nothing to
+ * grass, which has next to none, and turns grey stone purple */
+#define SHADE_BLUE 0.28f
+static const float BLUE[3] = { 0.45f, 1.0f, 3.2f };
+#define SUN_MORE 1.0875f
+/* the water's share of what it mirrors, over deep water; the sky in it */
+#define MIRROR 0.38f
+static const float MIRROR_SKY[3] = { 0.30f, 0.38f, 0.50f };
+#define MIRROR_SHADE 0.6f /* how dark the land's shadow makes it */
+#define MIRROR_CLEAR 0.18f /* per block of water: how fast it mirrors as deep water does */
+/* of MIRROR, over the shallows: the land, and the sky, which would lie over
+ * the bed as a grey film */
+#define SHALLOW_LAND 0.45f
+#define SHALLOW_SKY 0.12f
+#define MIRROR_UNDER 1.7f /* light the water throws back at what hangs over it */
+#define MIRROR_UP 90      /* what is up to this high over the water: the window's BACK chunks and MARGIN */
+#define MIRRORS 8         /* water levels that mirror the land; past them, the sky only */
+#define WATER_CLEAR 0.5f  /* with relief: of WATER_ABS */
+/* the lamps' glow: three Gaussians, in blocks, and their weights */
+static const float HALO_R[3] = { 0.35f, 0.9f, 2.4f }, HALO_W[3] = { 0.35f, 0.75f, 1.6f };
+#define HALO 2.5f
+#define HALO_DAY 0.35f    /* of it by day */
+#define HALO_MAX 2.0f     /* what a byte of iso_image_t's glow holds */
 static const float NIGHT_SKY[3] = { 0.26f, 0.29f, 0.46f }, MOON_GAIN[3] = { 0.40f, 0.48f, 0.80f };
 static const float WATER_ABS[3] = { 0.11f, 0.05f, 0.04f };
 /* the sky the water mirrors, linear: the viewer's atmosphere at noon and at night */
 static const float REFL_HIGH[2][3] = { { 0.20f, 0.36f, 0.66f }, { 0.0070f, 0.0103f, 0.0395f } };
 static const float REFL_LOW[2][3] = { { 0.50f, 0.60f, 0.72f }, { 0.0194f, 0.0251f, 0.0722f } };
 
-enum { Q_SHADOWED = 1, Q_PLANT = 2, Q_LEAF = 4, Q_CORE = 8 };
+enum { Q_SHADOWED = 1, Q_PLANT = 2, Q_LEAF = 4, Q_CORE = 8, Q_UNDER = 16 }; /* Q_UNDER: only mirrored */
 
 /* A quad as drawn: screen corners in 1/SUB pixels from the image's
  * corner, depth (x + y + z: larger is nearer) and atlas texels, and its
@@ -83,7 +117,8 @@ typedef struct {
     float dark[4][3], lit[4][3];
     float s[4][3]; /* shadow map texel x, y; blocks along the sun */
     float slope[2]; /* the face's own plane in the map: blocks per texel */
-    float glow, garea, gm, F, sky[3]; /* glow: its light level, how much of it is bright, its brightest (decode_glow) */
+    float glow, garea, gm, F, sky[3]; /* glow: its light level, how much of it is bright, its brightest (decode_glow); water's gm: how far it faces up */
+    float cool[4]; /* with relief: how much of the shade is the day's */
 } iql_t;
 
 /* COLOR_0's alpha, prism's state_t.glow, as the viewer's GLOW_SET: the light
@@ -111,6 +146,14 @@ typedef struct {
     uint8_t *thin;
 } smap_t;
 
+/* Still water at y (the mesh's) and the land over it turned upside down
+ * there: that is what the water shows from the eye, a parallel view. Its
+ * triangles per band, CSR. */
+typedef struct {
+    float y;
+    uint32_t *bin, *bin0;
+} mirror_t;
+
 typedef struct {
     const canvas_t *atlas;
     /* the atlas in linear terms at the level the pixels sample: texels a
@@ -129,8 +172,13 @@ typedef struct {
     size_t nq;
     uint32_t *bin, *bin0; /* triangles per band, CSR */
     int nbands;
+    const mbuf_t *mb;
+    size_t q0[MAT_COUNT + 1]; /* the materials' first quads */
+    mirror_t mir[MIRRORS];
+    int nmir;
+    uint8_t *mlev; /* per water quad: its mir, 255 none */
     smap_t sm;
-    int shadows;
+    int shadows, relief, ymin, ground; /* as iso_opts_t's */
     float Vn[3];
     _Atomic uint8_t *seen; /* light_defer: per quad, it shows in the core's pixels */
     double dw, sox, soy; /* world depth of local depth 0 (cx + cz + vert_y0); the window's corner, internal pixels */
@@ -435,9 +483,14 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
     if (nl < 1e-9f) return 0;
     for (int a = 0; a < 3; a++) n[a] /= nl;
     float facing = n[0] * I->Vn[0] + n[1] * I->Vn[1] + n[2] * I->Vn[2];
+    int under = 0;
     /* glass both sides, as the viewer's; water one, or where the mesh is
      * cut (the region's edge) its far side shows as a wall of water */
-    if (m != MAT_BLEND) { if (facing <= 0) return 0; }
+    if (m != MAT_BLEND) {
+        /* turned from the eye: only the water may show it (a crown from below) */
+        if (facing <= 0 && (!I->nmir || m == MAT_WATER || facing - 2 * n[1] * I->Vn[1] <= 0 || fmaxf(P[1], P[7]) <= I->mir[0].y)) return 0;
+        under = facing <= 0;
+    }
     else if (facing < 0) for (int a = 0; a < 3; a++) n[a] = -n[a];
     const sun_t *S = &I->sun;
     const uint8_t *C0 = &mb->col[lq * 4 * VSTRIDE];
@@ -456,21 +509,27 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             o->mat = (uint8_t)m;
             o->flags = 0;
             l->glow = l->garea = 0;
+            float now[3];
+            for (int c = 0; c < 3; c++)
+                now[c] = I->relief ? 0.2f * S->sky[c] + (S->night > 0.5f ? 0.16f : 0.8f * S->dir[1]) * S->gain[c] : 0.4f + 0.6f * S->sky[c];
             for (int i = 0; i < 4; i++) {
                 double sx, sy;
+                float foot = 1;
+                if (I->relief) foot = 1 - CUT_FOOT * (1 - smoothstepf(0, fmaxf(8, 0.7f * (float)(I->ground - I->ymin)), P[i * 3 + 1] + (float)(vert_y0 - I->ymin)));
                 project(I, cx, cz, &P[i * 3], &sx, &sy, &o->d[i]);
                 o->X[i] = (int32_t)llround((sx - ox) * SUB);
                 o->Y[i] = (int32_t)llround((sy - oy) * SUB);
                 o->u[i] = mb->uv[(lq * 4 + i) * 2] * I->atlas->width;
                 o->v[i] = mb->uv[(lq * 4 + i) * 2 + 1] * I->atlas->height;
-                for (int c = 0; c < 3; c++) l->dark[i][c] = l->lit[i][c] = L * (0.4f + 0.6f * S->sky[c]);
+                l->cool[i] = 0;
+                for (int c = 0; c < 3; c++) l->dark[i][c] = l->lit[i][c] = L * now[c] * foot;
             }
             return 1;
         }
     }
     int plant = C0[7] == 0, leaf = C0[7] == LEAF_ALPHA;
     o->mat = (uint8_t)m;
-    o->flags = (uint8_t)((plant ? Q_PLANT : 0) | (leaf ? Q_LEAF : 0));
+    o->flags = (uint8_t)((plant ? Q_PLANT : 0) | (leaf ? Q_LEAF : 0) | (under ? Q_UNDER : 0));
     decode_glow(C0[3], l);
     float ndl = n[0] * S->dir[0] + n[1] * S->dir[1] + n[2] * S->dir[2];
     float diff = clampf((plant ? S->dir[1] : ndl) / SUN_REF, 0, 1.3f);
@@ -496,6 +555,7 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             vc[c] = fmaxf(col - BLOCK_DAY_V * blk, 0) * S->sky[c] + blk * S->blk;
         }
         if (m == MAT_WATER) {
+            l->cool[i] = 0;
             for (int c = 0; c < 3; c++) l->dark[i][c] = l->lit[i][c] = powlin(vc[c] * 2) * 0.6f;
             continue;
         }
@@ -527,6 +587,9 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             }
         } else
             for (int c = 0; c < 3; c++) sl[c] = sa[c] * diff;
+        float rs = 1, rk = 1;
+        if (I->relief) relief_at(p, &rs, &rk);
+        for (int c = 0; c < 3; c++) sl[c] *= rs;
         int lit = sl[0] + sl[1] + sl[2] > 0;
         any_sun |= lit;
         for (int c = 0; c < 3; c++) {
@@ -536,6 +599,13 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             float h = fmaxf(1 - fabsf(la - room) / 0.1f, 0);
             sum = fmaxf(sum + fmaxf(fminf(la, room) - h * h * 0.025f, 0), vc[c]);
             l->lit[i][c] = lit ? powlin(sum * 2) : l->dark[i][c];
+            if (I->relief) {
+                /* only the day's part of the shade: the lamps' stays as it is */
+                float d = clampf((vc[c] - la) / fmaxf(vc[c], 1e-4f), 0, 1), day = 1 - S->night, sun = l->lit[i][c] - l->dark[i][c];
+                if (c == 1) l->cool[i] = d * day;
+                l->dark[i][c] *= 1 + ((1 + SKY_TINT[c] * day) * rk * (1 - SHADE_DEEP) - 1) * d;
+                l->lit[i][c] = l->dark[i][c] + sun * (1 + SUN_TINT[c] * day) * SUN_MORE;
+            }
         }
         if (I->shadows) {
             float ps[3] = { p[0] + ns[0] * push, p[1] + ns[1] * push, p[2] + ns[2] * push };
@@ -565,6 +635,7 @@ static int prep_quad(const iso_t *I, const mbuf_t *mb, int m, size_t lq, double 
             float lo = REFL_LOW[0][c] + (REFL_LOW[1][c] - REFL_LOW[0][c]) * nt;
             l->sky[c] = lo + (hi - lo) * t;
         }
+        l->gm = n[1];
     }
     return 1;
 }
@@ -630,12 +701,14 @@ static void *light_worker(void *arg) {
 /* ---- drawing a band ---- */
 
 /* P_SEEN_*: the glass passes for where the nearest glass is, drawing nothing */
-enum { P_VIS, P_WATER, P_GLASS_BACK, P_GLASS_FRONT, P_SEEN_BACK, P_SEEN_FRONT };
+enum { P_VIS, P_WATER, P_GLASS_BACK, P_GLASS_FRONT, P_SEEN_BACK, P_SEEN_FRONT, P_MIRROR };
 
 typedef struct {
     int y0, h; /* internal rows */
     uint32_t *vis, *wid, *gid; /* gid: the nearest glass drawn */
-    float *dep, *wdep, *gdep, *col;
+    float *dep, *wdep, *gdep, *col, *em; /* em: the light given off (shade's), NULL without relief */
+    uint32_t *mid; /* with mirrors: the triangle the water shows there, + 1, and its depth, turned over */
+    float *mdep;
     uint32_t *glass;
     size_t nglass, cglass;
 } band_t;
@@ -709,7 +782,9 @@ static void ease_white(float out[3], float light) {
     for (int c = 0; c < 3; c++) out[c] = (own + (out[c] - own) * (0.75f + 0.25f * s)) * s;
 }
 
-static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[3], float out[4]) {
+/* em, unless NULL: the light it gives off, for the lamps' glow (halo), in
+ * its own colour rather than its near-white middle's: a white one is fog */
+static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[3], float out[4], float em[3]) {
     const iql_t *l = &I->ql[q->li];
     float dark[3] = { 0 }, lit[3] = { 0 }, s[3] = { 0 };
     for (int k = 0; k < 3; k++) {
@@ -731,14 +806,21 @@ static void shade(const iso_t *I, const iq_t *q, const int tv[3], const float b[
     float ly = 0.2126f * lit[0] + 0.7152f * lit[1] + 0.0722f * lit[2];
     float lift = AMB_LIFT * clampf(dy / fmaxf(ly, 1e-4f), 0, 1);
     float ty = 0.2126f * tex[0] + 0.7152f * tex[1] + 0.0722f * tex[2];
-    for (int c = 0; c < 3; c++) out[c] = tex[c] * (lit[c] + lift * dark[c]);
+    float blue = 0;
+    if (I->relief && q->mat != MAT_BLEND)
+        blue = SHADE_BLUE * clampf(dy / fmaxf(ly, 1e-4f), 0, 1) * (b[0] * l->cool[tv[0]] + b[1] * l->cool[tv[1]] + b[2] * l->cool[tv[2]])
+               * (1 - 0.8f * clampf(tex[2] / fmaxf(ty, 1e-4f), 0, 1));
+    for (int c = 0; c < 3; c++) out[c] = (tex[c] + blue * (ty * BLUE[c] - tex[c])) * (lit[c] + lift * dark[c]);
     if (l->glow > 0) { /* the viewer's GLOW_ADD, at GLOW_D blocks away: half */
         float mask = smoothstepf(0.267f * l->gm, 0.933f * l->gm, ty);
         for (int c = 0; c < 3; c++) {
             float cap = tex[c] * EMIT_FULL, full = fmaxf(fminf(out[c], cap), cap * l->glow);
             float part = out[c] + tex[c] * l->glow * 0.5f * GLOW * mask;
             out[c] = part + (full - part) * l->garea;
+            if (em) em[c] = out[c] * mask * l->glow;
         }
+        float e = em ? fmaxf(em[0], fmaxf(em[1], em[2])) : 0;
+        if (e > 0) for (int c = 0; c < 3; c++) em[c] = fminf(e, 1.5f) * dpowf(em[c] / e, 2.5f);
     }
     if (q->mat != MAT_BLEND) ease_white(out, fmaxf(lit[0] + lift * dark[0], fmaxf(lit[1] + lift * dark[1], lit[2] + lift * dark[2])));
     out[3] = tex[3];
@@ -753,13 +835,30 @@ static void bary_at(const iq_t *q, const int tv[3], int px, int py, float b[3]) 
     b[2] = 1 - b[0] - b[1];
 }
 
-static void raster(const iso_t *I, band_t *B, uint32_t tri, int pass) {
+/* quad k turned upside down in the water of mirror lev */
+static iq_t mirrored(const iso_t *I, size_t k, int lev) {
+    iq_t q = I->q[k];
+    int m = 0;
+    while (k >= I->q0[m + 1]) m++;
+    const float *P = &I->mb[m].pos[(k - I->q0[m]) * 12];
+    for (int i = 0; i < 4; i++) {
+        double up = 2 * ((double)P[i * 3 + 1] - I->mir[lev].y);
+        q.Y[i] += (int32_t)llround(up * I->scale * I->ss * SUB);
+        q.d[i] -= (float)up;
+    }
+    return q;
+}
+
+/* lev: P_MIRROR's mirror */
+static void raster(const iso_t *I, band_t *B, uint32_t tri, int pass, int lev) {
     const iq_t *q = &I->q[tri >> 1];
+    iq_t over;
+    if (pass == P_MIRROR) { over = mirrored(I, tri >> 1, lev); q = &over; }
     int tv[3] = { TRI[tri & 1][0], TRI[tri & 1][1], TRI[tri & 1][2] };
     int64_t X[3], Y[3];
     for (int k = 0; k < 3; k++) { X[k] = q->X[tv[k]]; Y[k] = q->Y[tv[k]]; }
     int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (Y[1] - Y[0]) * (X[2] - X[0]);
-    if (area == 0) return;
+    if (area == 0 || (pass == P_MIRROR && area < 0)) return; /* turned over, what faces the water winds the other way */
     if (area < 0) {
         int t = tv[1]; tv[1] = tv[2]; tv[2] = t;
         int64_t a = X[1]; X[1] = X[2]; X[2] = a;
@@ -803,8 +902,9 @@ static void raster(const iso_t *I, band_t *B, uint32_t tri, int pass) {
             b[2] = 1 - b[0] - b[1];
             float d = b[0] * q->d[tv[0]] + b[1] * q->d[tv[1]] + b[2] * q->d[tv[2]];
             size_t i = row + px;
-            if (d <= B->dep[i]) continue;
+            if (pass == P_MIRROR ? d <= B->mdep[i] || d >= B->wdep[i] || !B->wid[i] || I->mlev[((B->wid[i] - 1) >> 1) - I->q0[MAT_WATER]] != lev : d <= B->dep[i]) continue;
             switch (pass) {
+            case P_MIRROR:
             case P_VIS:
                 if (q->mat == MAT_MASK) {
                     float u = b[0] * q->u[tv[0]] + b[1] * q->u[tv[1]] + b[2] * q->u[tv[2]];
@@ -813,6 +913,7 @@ static void raster(const iso_t *I, band_t *B, uint32_t tri, int pass) {
                     tex_at(I, u, v, t4);
                     if (t4[3] < (I->lvl ? 0.35f : 0.5f)) continue;
                 }
+                if (pass == P_MIRROR) { B->mdep[i] = d; B->mid[i] = tri + 1; break; }
                 B->dep[i] = d;
                 B->vis[i] = tri + 1;
                 break;
@@ -823,7 +924,7 @@ static void raster(const iso_t *I, band_t *B, uint32_t tri, int pass) {
                 if ((pass == P_GLASS_BACK || pass == P_SEEN_BACK) != (d < B->wdep[i])) continue;
                 float c[4];
                 if (pass == P_SEEN_BACK || pass == P_SEEN_FRONT) quad_tex(I, q, tv, b, c); /* its alpha, unlit yet */
-                else shade(I, q, tv, b, c);
+                else shade(I, q, tv, b, c, NULL);
                 if (pass == P_GLASS_BACK || pass == P_GLASS_FRONT) {
                     float *o = &B->col[i * 4];
                     for (int k = 0; k < 3; k++) o[k] = o[k] * (1 - c[3]) + c[k] * c[3];
@@ -846,6 +947,19 @@ static int cmp_glass(const void *a, const void *b) {
     return (ia > ib) - (ia < ib);
 }
 
+/* world x, z of what is at depth d in pixel px, py (the window's, with ss) */
+static void world_at(const iso_t *I, int px, int py, float d, double *x, double *z) {
+    double S = (double)I->scale * I->ss, a = (I->sox + px + 0.5) / S, b = (I->soy + py + 0.5) / S - 320.5;
+    double s = (d + I->dw + b) * 2 / 3; /* x + z, turned; a: x - z */
+    *x = (s + a) / 2;
+    *z = (s - a) / 2;
+    const iso_image_t *g = I->img;
+    if (!g->turned) return;
+    double ax = *x - g->px, az = *z - g->pz;
+    *x = g->px + ax * g->c + az * g->s;
+    *z = g->pz - ax * g->s + az * g->c;
+}
+
 /* The band's nearest opaque or cut-out triangle and water per pixel, and
  * its glass listed. */
 static void band_vis(const iso_t *I, band_t *B, int bi) {
@@ -855,11 +969,12 @@ static void band_vis(const iso_t *I, band_t *B, int bi) {
         B->vis[i] = B->wid[i] = B->gid[i] = 0;
     }
     memset(B->col, 0, n * 4 * sizeof *B->col);
+    if (B->em) memset(B->em, 0, n * 3 * sizeof *B->em);
     B->nglass = 0;
     for (uint32_t k = I->bin0[bi]; k < I->bin0[bi + 1]; k++) {
         uint32_t t = I->bin[k];
         int m = I->q[t >> 1].mat;
-        if (m == MAT_OPAQUE || m == MAT_MASK) raster(I, B, t, P_VIS);
+        if (m == MAT_OPAQUE || m == MAT_MASK) raster(I, B, t, P_VIS, 0);
         else if (m == MAT_BLEND) {
             if (B->nglass == B->cglass) {
                 B->cglass = B->cglass ? B->cglass * 2 : 1024;
@@ -870,7 +985,12 @@ static void band_vis(const iso_t *I, band_t *B, int bi) {
         }
     }
     for (uint32_t k = I->bin0[bi]; k < I->bin0[bi + 1]; k++)
-        if (I->q[I->bin[k] >> 1].mat == MAT_WATER) raster(I, B, I->bin[k], P_WATER);
+        if (I->q[I->bin[k] >> 1].mat == MAT_WATER) raster(I, B, I->bin[k], P_WATER, 0);
+    if (B->mid) {
+        for (size_t i = 0; i < n; i++) { B->mdep[i] = -1e30f; B->mid[i] = 0; }
+        for (int l = 0; l < I->nmir; l++)
+            for (uint32_t k = I->mir[l].bin0[bi]; k < I->mir[l].bin0[bi + 1]; k++) raster(I, B, I->mir[l].bin[k], P_MIRROR, l);
+    }
     /* glass back to front (by its quad's middle) */
     qsort(B->glass, B->nglass, sizeof *B->glass, cmp_glass);
 }
@@ -888,14 +1008,15 @@ static uint32_t band_front(const band_t *B, size_t i) {
  * or under the water or glass that is */
 static void see_band(const iso_t *I, band_t *B, int bi) {
     band_vis(I, B, bi);
-    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_SEEN_BACK);
-    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_SEEN_FRONT);
+    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_SEEN_BACK, 0);
+    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_SEEN_FRONT, 0);
     size_t n = (size_t)I->W * B->h;
     for (size_t i = 0; i < n; i++) {
         uint32_t t = band_front(B, i);
         if (!t || !(I->q[(t - 1) >> 1].flags & Q_CORE)) continue;
         if (B->vis[i]) atomic_store_explicit(&I->seen[(B->vis[i] - 1) >> 1], 1, memory_order_relaxed);
         if (B->wid[i]) atomic_store_explicit(&I->seen[(B->wid[i] - 1) >> 1], 1, memory_order_relaxed);
+        if (B->mid && B->mid[i]) atomic_store_explicit(&I->seen[(B->mid[i] - 1) >> 1], 1, memory_order_relaxed);
     }
 }
 
@@ -911,11 +1032,11 @@ static void draw_band(const iso_t *I, band_t *B, int bi) {
             if (q->li == NO_LIGHT) continue; /* not the core's nearest: dropped below */
             float b[3], c[4];
             bary_at(q, TRI[t & 1], px, py + B->y0, b);
-            shade(I, q, TRI[t & 1], b, c);
+            shade(I, q, TRI[t & 1], b, c, B->em ? &B->em[i * 3] : NULL);
             memcpy(&B->col[i * 4], c, 3 * sizeof *c);
             B->col[i * 4 + 3] = 1;
         }
-    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_GLASS_BACK);
+    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_GLASS_BACK, 0);
     /* the water: what is under it, dimmed by the water it is seen through, and the sky it mirrors */
     for (int py = 0; py < B->h; py++)
         for (int px = 0; px < I->W; px++) {
@@ -932,13 +1053,36 @@ static void draw_band(const iso_t *I, band_t *B, int bi) {
             float *o = &B->col[i * 4];
             float path = B->dep[i] > -1e29f ? (B->wdep[i] - B->dep[i]) * 0.57735f : 1e9f;
             for (int c = 0; c < 3; c++) {
-                float tr = dexpf(-path * WATER_ABS[c]);
+                float tr = dexpf(-path * (I->relief ? WATER_CLEAR * WATER_ABS[c] : WATER_ABS[c]));
                 float under = o[c] * tr + base[c] * (1 - tr) * 0.5f;
-                o[c] = under + (l->sky[c] - under) * l->F;
+                if (B->em) B->em[i * 3 + c] *= tr;
+                o[c] = I->relief && l->gm > 0.5f ? under : under + (l->sky[c] - under) * l->F;
+            }
+            if (I->relief && l->gm > 0.5f) {
+                double x, z;
+                float up[4], em[3] = { 0 }, shallow = SHALLOW_SKY;
+                world_at(I, px, py + B->y0, B->wdep[i], &x, &z);
+                for (int c = 0; c < 3; c++) up[c] = l->sky[c] * MIRROR_SKY[c];
+                if (B->mid && B->mid[i]) {
+                    uint32_t mt = B->mid[i] - 1;
+                    iq_t mq = mirrored(I, mt >> 1, I->mlev[(t >> 1) - I->q0[MAT_WATER]]);
+                    bary_at(&mq, TRI[mt & 1], px, py + B->y0, b);
+                    if (mq.li != NO_LIGHT) {
+                        shade(I, &mq, TRI[mt & 1], b, up, em);
+                        if (mq.flags & Q_UNDER) for (int c = 0; c < 3; c++) up[c] *= MIRROR_UNDER;
+                        shallow = SHALLOW_LAND;
+                    }
+                }
+                float deep = 1 - dexpf(-path * MIRROR_CLEAR), F = fmaxf(l->F, MIRROR * (shallow + (1 - shallow) * deep));
+                float day = 1 - MIRROR_SHADE * (1 - fminf(relief_water(x - reg_x0, z - reg_z0), 1)) * deep;
+                for (int c = 0; c < 3; c++) {
+                    o[c] = o[c] * day * (1 - F) + up[c] * F;
+                    if (B->em) B->em[i * 3 + c] += em[c] * F;
+                }
             }
             o[3] = 1;
         }
-    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_GLASS_FRONT);
+    for (size_t k = 0; k < B->nglass; k++) raster(I, B, B->glass[k], P_GLASS_FRONT, 0);
     /* the pixels whose nearest surface is not the core's are another window's */
     for (size_t i = 0; i < n; i++) {
         uint32_t t = band_front(B, i);
@@ -998,6 +1142,22 @@ static void *draw_worker(void *arg) {
                     d[c] = (uint8_t)lrintf((v * a + d[c] * da * (1 - a)) / oa);
                 }
                 d[3] = (uint8_t)lrintf(oa * 255);
+                if (B->em) {
+                    float e[3] = { 0 };
+                    for (int sy = 0; sy < ss; sy++)
+                        for (int sx = 0; sx < ss; sx++) {
+                            size_t i = (size_t)(r * ss + sy) * I->W + x * ss + sx;
+                            if (B->col[i * 4 + 3] > 0) for (int c = 0; c < 3; c++) e[c] += B->em[i * 3 + c];
+                        }
+                    if (!img->glow[y] && e[0] + e[1] + e[2] > 0) {
+                        img->glow[y] = calloc((size_t)img->w, 3);
+                        if (!img->glow[y]) { fprintf(stderr, "out of memory for the image\n"); exit(1); }
+                    }
+                    if (img->glow[y]) {
+                        uint8_t *g = img->glow[y] + (size_t)gx * 3;
+                        for (int c = 0; c < 3; c++) g[c] = (uint8_t)lrintf(clampf(e[c] / (float)(ss * ss) / HALO_MAX, 0, 1) * 255 + (float)g[c] * (1 - a));
+                    }
+                }
                 if (img->hts) {
                     /* the nearest surface's depth (x + y + z) among the
                      * samples drawn, and so its y at this pixel's centre */
@@ -1087,7 +1247,113 @@ void iso_image_free(iso_image_t *img) {
     free(img->rows); free(img->x0); free(img->x1);
     if (img->hts) for (int y = 0; y < img->h; y++) free(img->hts[y]);
     free(img->hts);
+    if (img->glow) for (int y = 0; y < img->h; y++) free(img->glow[y]);
+    free(img->glow);
     memset(img, 0, sizeof *img);
+}
+
+/* The lamps' glow over what is about them: the light given off (glow),
+ * summed into cells, spread by the Gaussians, and added in linear terms,
+ * eased as it nears white. The picture is written with it, so it is done
+ * once, when all of it is drawn. */
+typedef struct { int c, w, h; float *a; } hmap_t;
+typedef struct {
+    const iso_image_t *img;
+    int x0, y0, w, h;
+    hmap_t m[3];
+    float lin[256];
+    _Atomic int level, row;
+} halo_t;
+
+static void halo_spread(const halo_t *J, hmap_t *m, float sigma) {
+    m->a = calloc((size_t)m->w * m->h * 3, sizeof *m->a);
+    float *t = calloc((size_t)m->w * m->h * 3, sizeof *t);
+    if (!m->a || !t) { fprintf(stderr, "out of memory for the image\n"); exit(1); }
+    for (int y = 0; y < J->h; y++) {
+        const uint8_t *g = J->img->glow[J->y0 + y];
+        if (!g) continue;
+        for (int x = 0; x < J->w; x++) {
+            const uint8_t *p = g + (size_t)(J->x0 + x) * 3;
+            float *o = &m->a[((size_t)(y / m->c) * m->w + x / m->c) * 3];
+            if (p[0] | p[1] | p[2]) for (int k = 0; k < 3; k++) o[k] += p[k] * (HALO_MAX / 255) / (float)(m->c * m->c);
+        }
+    }
+    float k[64], sum = 0;
+    int R = (int)ceilf(3 * sigma);
+    if (R > 63) R = 63;
+    for (int i = 0; i <= R; i++) { k[i] = expf(-0.5f * (float)(i * i) / (sigma * sigma)); sum += i ? 2 * k[i] : k[i]; }
+    for (int i = 0; i <= R; i++) k[i] /= sum;
+    for (int y = 0; y < m->h; y++)
+        for (int x = 0; x < m->w; x++) {
+            const float *p = &m->a[((size_t)y * m->w + x) * 3];
+            if (p[0] + p[1] + p[2] == 0) continue;
+            for (int d = -R; d <= R; d++)
+                if (x + d >= 0 && x + d < m->w) for (int c = 0; c < 3; c++) t[((size_t)y * m->w + x + d) * 3 + c] += p[c] * k[abs(d)];
+        }
+    memset(m->a, 0, (size_t)m->w * m->h * 3 * sizeof *m->a);
+    for (int y = 0; y < m->h; y++)
+        for (int d = -R; d <= R; d++) {
+            if (y + d < 0 || y + d >= m->h) continue;
+            const float *p = &t[(size_t)y * m->w * 3];
+            float *o = &m->a[(size_t)(y + d) * m->w * 3];
+            for (int x = 0; x < m->w * 3; x++) o[x] += p[x] * k[abs(d)];
+        }
+    free(t);
+}
+
+static void *halo_spread_worker(void *arg) {
+    halo_t *J = arg;
+    for (int l; (l = atomic_fetch_add(&J->level, 1)) < 3;) halo_spread(J, &J->m[l], HALO_R[l] * (float)J->img->glow_s / (float)J->m[l].c);
+    return NULL;
+}
+
+static void *halo_add_worker(void *arg) {
+    halo_t *J = arg;
+    enum { ROWS = 16 };
+    for (int y0; (y0 = atomic_fetch_add(&J->row, ROWS)) < J->h;)
+        for (int y = y0; y < y0 + ROWS && y < J->h; y++) {
+            uint8_t *d = J->img->rows[J->y0 + y];
+            if (!d) continue;
+            d += (size_t)J->x0 * 4;
+            for (int x = 0; x < J->w; x++, d += 4) {
+                if (!d[3]) continue;
+                float g[3] = { 0 };
+                for (int l = 0; l < 3; l++) {
+                    const hmap_t *m = &J->m[l];
+                    float fx = fmaxf(((float)x + 0.5f) / (float)m->c - 0.5f, 0), fy = fmaxf(((float)y + 0.5f) / (float)m->c - 0.5f, 0);
+                    int ix = (int)fx, iy = (int)fy;
+                    fx -= (float)ix; fy -= (float)iy;
+                    const float *p = &m->a[((size_t)iy * m->w + ix) * 3], *q = p + (size_t)m->w * 3;
+                    for (int c = 0; c < 3; c++) g[c] += HALO_W[l] * ((p[c] * (1 - fx) + p[c + 3] * fx) * (1 - fy) + (q[c] * (1 - fx) + q[c + 3] * fx) * fy);
+                }
+                if (g[0] + g[1] + g[2] < 1e-4f) continue;
+                for (int c = 0; c < 3; c++) {
+                    float v = J->lin[d[c]];
+                    d[c] = (uint8_t)lrintf(lin_to_srgb(v + (1 - v) * (1 - expf(-g[c] * J->img->glow_k))) * 255);
+                }
+            }
+        }
+    return NULL;
+}
+
+static void halo(const iso_image_t *img, int x0, int y0, int w, int h, int nthreads) {
+    int any = 0;
+    if (img->glow) for (int y = y0; y < y0 + h && !any; y++) any = img->glow[y] != NULL;
+    if (!any) return;
+    if (nthreads > 256) nthreads = 256;
+    halo_t J = { .img = img, .x0 = x0, .y0 = y0, .w = w, .h = h };
+    int c0 = img->glow_s / 4 < 1 ? 1 : img->glow_s / 4; /* the narrowest's cells: a quarter block */
+    for (int l = 0; l < 3; l++) J.m[l] = (hmap_t){ .c = c0 << l, .w = w / (c0 << l) + 2, .h = h / (c0 << l) + 2 };
+    for (int i = 0; i < 256; i++) J.lin[i] = srgb_to_lin((float)i / 255.0f);
+    atomic_store(&J.level, 0);
+    atomic_store(&J.row, 0);
+    pthread_t th[256];
+    int n3 = nthreads < 3 ? nthreads : 3;
+    for (int i = 0; i < n3; i++) pthread_create(&th[i], NULL, halo_spread_worker, &J);
+    for (int i = 0; i < n3; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < nthreads; i++) pthread_create(&th[i], NULL, halo_add_worker, &J);
+    for (int i = 0; i < nthreads; i++) pthread_join(th[i], NULL);
+    for (int l = 0; l < 3; l++) free(J.m[l].a);
 }
 
 /* Writes what was drawn, cropped to it; *box gets its corner in projected
@@ -1104,6 +1370,7 @@ int iso_image_write(const iso_image_t *img, const char *path, int nthreads, long
     if (y0 > y1) { fprintf(stderr, "iso: nothing to draw there (the area is empty above --ymin)\n"); return 1; }
     int w = x1 - x0 + 1, h = y1 - y0 + 1;
     box[0] = img->ox + x0; box[1] = img->oy + y0; box[2] = w; box[3] = h;
+    halo(img, x0, y0, w, h, nthreads);
     png_stream_t *st = png_stream_begin(path, (uint32_t)w, (uint32_t)h, 6, nthreads);
     if (!st) { fprintf(stderr, "can't write %s\n", path); return 1; }
     enum { ROWS = 64 };
@@ -1171,6 +1438,95 @@ int iso_image_write_heights(const iso_image_t *img, const char *path, int nthrea
     return 0;
 }
 
+/* The levels still water stands at in the window, the widest first kept,
+ * then the lowest first (prep_quad's); and each water quad's. */
+static void find_mirrors(iso_t *I) {
+    const mbuf_t *w = &I->mb[MAT_WATER];
+    size_t n = w->nv / 4;
+    struct { float y; double area; } lev[256];
+    int nl = 0;
+    I->nmir = 0;
+    I->mlev = xmalloc(n + 1);
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t k = 0; k < n; k++) {
+            const float *P = &w->pos[k * 12];
+            float y = P[1];
+            I->mlev[k] = 255;
+            if (P[4] != y || P[7] != y || P[10] != y) continue;
+            if (pass) {
+                for (int i = 0; i < I->nmir; i++) if (I->mir[i].y == y) I->mlev[k] = (uint8_t)i;
+                continue;
+            }
+            int i = 0;
+            while (i < nl && lev[i].y != y) i++;
+            if (i == nl) { if (nl == 256) continue; lev[nl].y = y; lev[nl++].area = 0; }
+            lev[i].area += fabs((double)(P[6] - P[0]) * (P[8] - P[2]));
+        }
+        if (pass) break;
+        while (I->nmir < MIRRORS && nl) {
+            int m = 0;
+            for (int i = 1; i < nl; i++) if (lev[i].area > lev[m].area) m = i;
+            int at = I->nmir++;
+            for (; at && I->mir[at - 1].y > lev[m].y; at--) I->mir[at].y = I->mir[at - 1].y;
+            I->mir[at].y = lev[m].y;
+            lev[m] = lev[--nl];
+        }
+    }
+}
+
+/* What each mirror may show: the quads over its water that, turned over,
+ * come where there is some (by squares of a band's height). */
+typedef struct { iso_t *I; _Atomic int next; } mjob_t;
+
+static void *bin_mirrors_worker(void *arg) {
+    mjob_t *J = arg;
+    iso_t *I = J->I;
+    int cell = BAND * I->ss, cw = (I->W + cell - 1) / cell;
+    uint8_t *has = xmalloc((size_t)cw * I->nbands);
+    float *lo = xmalloc(I->nq * sizeof *lo), *hi = xmalloc(I->nq * sizeof *hi);
+    for (int l; (l = atomic_fetch_add(&J->next, 1)) < I->nmir;) {
+        memset(has, 0, (size_t)cw * I->nbands);
+        for (int pass = 0; pass < 2; pass++) /* the water's squares, then the land */
+            for (size_t k = pass ? 0 : I->q0[MAT_WATER], n = pass ? I->nq : I->q0[MAT_WATER + 1]; k < n; k++) {
+                const iq_t *q = &I->q[k];
+                if (pass) { lo[k] = 1; hi[k] = 0; }
+                if (q->mat == 255 || (pass ? q->mat != MAT_OPAQUE && q->mat != MAT_MASK : I->mlev[k - I->q0[MAT_WATER]] != l)) continue;
+                int64_t x0 = INT64_MAX, x1 = INT64_MIN, y0 = INT64_MAX, y1 = INT64_MIN;
+                iq_t m = *q;
+                if (pass) {
+                    const float *P = &I->mb[q->mat].pos[(k - I->q0[q->mat]) * 12];
+                    float top = fmaxf(fmaxf(P[1], P[4]), fmaxf(P[7], P[10])) - I->mir[l].y;
+                    if (top <= 0.01f || top > MIRROR_UP) continue;
+                    m = mirrored(I, k, l);
+                }
+                for (int i = 0; i < 4; i++) {
+                    if (m.X[i] < x0) x0 = m.X[i];
+                    if (m.X[i] > x1) x1 = m.X[i];
+                    if (m.Y[i] < y0) y0 = m.Y[i];
+                    if (m.Y[i] > y1) y1 = m.Y[i];
+                }
+                int64_t S = (int64_t)cell * SUB;
+                if (x1 < 0 || y1 < 0) continue;
+                int cx0 = x0 < 0 ? 0 : (int)(x0 / S), cx1 = (int)(x1 / S), cy0 = y0 < 0 ? 0 : (int)(y0 / S), cy1 = (int)(y1 / S), any = 0;
+                for (int y = cy0; y <= cy1 && y < I->nbands; y++)
+                    for (int x = cx0; x <= cx1 && x < cw; x++) { if (!pass) has[(size_t)y * cw + x] = 1; any |= has[(size_t)y * cw + x]; }
+                if (pass && any) { lo[k] = (float)y0 / SUB / I->ss; hi[k] = (float)y1 / SUB / I->ss; }
+            }
+        bin_rows(I->nq, lo, hi, BAND, I->nbands, &I->mir[l].bin, &I->mir[l].bin0);
+    }
+    free(lo); free(hi); free(has);
+    return NULL;
+}
+
+static void bin_mirrors(iso_t *I, int nthreads) {
+    mjob_t J = { .I = I };
+    atomic_store(&J.next, 0);
+    pthread_t th[MIRRORS];
+    int n = nthreads < I->nmir ? nthreads : I->nmir;
+    for (int i = 0; i < n; i++) pthread_create(&th[i], NULL, bin_mirrors_worker, &J);
+    for (int i = 0; i < n; i++) pthread_join(th[i], NULL);
+}
+
 /* Draws the window's level 0 (mb, lit by the window loaded) into img,
  * the pixels whose nearest surface is in core (world x0, z0, x1, z1). */
 int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, const iso_opts_t *o, const int core[4]) {
@@ -1181,6 +1537,9 @@ int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, cons
     I.scale = o->scale;
     I.ss = o->ss;
     I.shadows = o->shadows;
+    I.relief = o->relief;
+    I.ymin = o->ymin;
+    I.ground = o->ground;
     memcpy(I.core, core, sizeof I.core);
     int ss = o->ss, nthreads = o->threads;
     for (int i = 0; i < 256; i++) I.lin[i] = srgb_to_lin(i / 255.0f);
@@ -1225,8 +1584,19 @@ int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, cons
     I.H = oh * ss;
     double ox = (double)(img->ox + px0) * ss, oy = (double)(img->oy + py0) * ss;
     I.dw = cx + cz + vert_y0; I.sox = ox; I.soy = oy;
+    if (img->turned) I.dw = (cx - img->px) * (img->c + img->s) + (cz - img->pz) * (img->c - img->s) + img->px + img->pz + vert_y0;
     build_mip(&I);
+    I.mb = mb;
+    memcpy(I.q0, q0, sizeof q0);
     if (I.shadows) build_smap(&I, mb, nthreads);
+    if (I.relief) {
+        relief_build(I.sun.dir, nthreads);
+        find_mirrors(&I);
+        if (!img->glow) img->glow = calloc((size_t)img->h, sizeof *img->glow);
+        if (!img->glow) { fprintf(stderr, "out of memory for the image\n"); exit(1); }
+        img->glow_k = HALO * (HALO_DAY + (1 - HALO_DAY) * I.sun.night);
+        img->glow_s = I.scale;
+    }
     I.nq = q0[MAT_COUNT];
     I.q = xmalloc(I.nq * sizeof *I.q);
     I.ql = light_defer ? NULL : xmalloc(I.nq * sizeof *I.ql); /* else once it is known which show */
@@ -1245,13 +1615,14 @@ int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, cons
     for (size_t k = 0; k < I.nq; k++) {
         const iq_t *q = &I.q[k];
         ylo[k] = 1; yhi[k] = 0;
-        if (q->mat == 255) continue;
+        if (q->mat == 255 || (q->flags & Q_UNDER)) continue;
         int32_t a = q->Y[0], b = q->Y[0];
         for (int i = 1; i < 4; i++) { if (q->Y[i] < a) a = q->Y[i]; if (q->Y[i] > b) b = q->Y[i]; }
         ylo[k] = (float)a / SUB / ss; yhi[k] = (float)b / SUB / ss;
     }
     bin_rows(I.nq, ylo, yhi, BAND, I.nbands, &I.bin, &I.bin0);
     free(ylo); free(yhi);
+    if (I.nmir) bin_mirrors(&I, nthreads);
     sort_iso = &I;
 
     int per = nthreads;
@@ -1265,6 +1636,11 @@ int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, cons
         bands[i].wdep = xmalloc(bn * sizeof *bands[i].wdep);
         bands[i].gdep = xmalloc(bn * sizeof *bands[i].gdep);
         bands[i].col = xmalloc(bn * 4 * sizeof *bands[i].col);
+        if (I.relief) bands[i].em = xmalloc(bn * 3 * sizeof *bands[i].em);
+        if (I.nmir) {
+            bands[i].mid = xmalloc(bn * sizeof *bands[i].mid);
+            bands[i].mdep = xmalloc(bn * sizeof *bands[i].mdep);
+        }
     }
     int nt = nthreads < I.nbands ? nthreads : I.nbands;
     if (light_defer) {
@@ -1298,9 +1674,11 @@ int iso_draw(iso_image_t *img, mbuf_t mb[MAT_COUNT], const canvas_t *atlas, cons
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
     for (int i = 0; i < per; i++) {
         free(bands[i].vis); free(bands[i].wid); free(bands[i].gid); free(bands[i].dep); free(bands[i].wdep);
-        free(bands[i].gdep); free(bands[i].col); free(bands[i].glass);
+        free(bands[i].gdep); free(bands[i].col); free(bands[i].em); free(bands[i].glass); free(bands[i].mid); free(bands[i].mdep);
     }
     free(bands);
+    for (int l = 0; l < I.nmir; l++) { free(I.mir[l].bin); free(I.mir[l].bin0); }
+    free(I.mlev);
     free(I.q); free(I.ql); free(I.bin); free(I.bin0); free(I.mip);
     if (I.shadows) { free(I.sm.solid); free(I.sm.plant); free(I.sm.thin); }
     return 0;

@@ -542,9 +542,18 @@ static inline int grid_air64(size_t i) {
     return !o;
 }
 
+/* ---- iso/relief.c ---- */
+
+void relief_build(const float sun[3], int nthreads);
+void relief_at(const float p[3], float *sun, float *sky);
+float relief_water(double x, double z);
+
 /* ---- iso/isodraw.c ---- */
 
-typedef struct { int scale, ss, shadows, threads; float sun; } iso_opts_t;
+/* relief: lit for a view from afar (isodraw.c); then ymin and ground, world
+ * y: the cut's foot, and about where the ground is (the cut darkens from
+ * there down) */
+typedef struct { int scale, ss, shadows, threads; float sun; int relief, ymin, ground; } iso_opts_t;
 
 /* An image drawn window by window: pixel (0, 0) is projected pixel ox, oy
  * (iso_project); a row is allocated when something is drawn in it, and
@@ -560,6 +569,11 @@ typedef struct {
     /* iso_image_heights: per pixel drawn, the world y of what it shows
      * (its nearest surface); NAN where nothing is */
     double **hts;
+    /* with relief: the light given off (rgb, a row where there is any), and
+     * how far and how strongly it glows (isodraw.c's halo) */
+    uint8_t **glow;
+    int glow_s;
+    float glow_k;
 } iso_image_t;
 
 void iso_project(int scale, double wx, double wy, double wz, double *sx, double *sy);
