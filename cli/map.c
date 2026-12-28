@@ -37,7 +37,7 @@
 #include <unistd.h>
 #endif
 
-#define BAKE_MB 1800 /* a region's bake at its peak, about (IHOU's dense build: 1.8 GB) */
+#define BAKE_MB 1800 /* a region's bake at its peak, about (dense jungle and villages: 1.6 GB) */
 
 typedef struct { int rx, rz; } reg_t;
 

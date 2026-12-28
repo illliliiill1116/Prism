@@ -20,7 +20,8 @@ const viewer = createViewer(document.getElementById("world"), { map: "mymap", su
 ```
 
 `viewer/embed.html` is a complete example. The options are the [URL
-parameters](../README.md#url-parameters) (`cam` and `at` as `[x, y, z]` or `"x,y,z"`), plus:
+parameters](viewer.md#url-parameters) (`cam` and `at` as `[x, y, z]` or
+`"x,y,z"`), plus:
 
 | Option | Meaning |
 |---|---|
